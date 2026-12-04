@@ -4,11 +4,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-04
+
 ### Fixed
 
 - A list that fails during the backfill is retried, up to 5 times over about five minutes, before the backfill is complete. One failed request left all existing objects of a type out of the repo until the next restart. A type that still fails is logged as `backfill incomplete` and doesn't count in `pickle_backfill_types_done`.
 
 - A watch that the API server ends within seconds is reopened with backoff, up to 2 minutes, instead of at once: such a type sent thousands of requests per second, since watches aren't rate limited. After an error other than `410 Gone` that repeats at the same resourceVersion, e.g. from a failing conversion webhook, the type is relisted instead of getting the same error again. A type that keeps failing at 2 minutes logs `watch keeps ending early` as a warning.
+
+- Memory is released again while a type can't be listed, e.g. behind a broken conversion webhook or a down aggregated API. A relist that kept failing held off the memory release for the whole pod, so its memory stayed at its peak for as long as the failure lasted. The list is now retried with backoff, from 10 seconds up to 2 minutes, instead of every 10 seconds, and memory is released between attempts.
 
 - Changes not yet pushed when the container restarts are no longer lost. The local clone outlives the container, and files written to it were taken for committed ones on the next start: additions, changes and deletions stayed out of Git until the object changed again or the pod was recreated. Pickle now compares the clone with the last known remote head on startup and commits what differs.
 
@@ -196,7 +200,9 @@ Less CPU and memory, with the same files and commits: in a lab cluster of 6,600 
 - Prometheus metrics and a health endpoint.
 - Plain manifests, a Helm chart, and docs.
 
-[Unreleased]: https://github.com/hatam-abolghasemi/pickle/compare/v1.2.3...HEAD
+[Unreleased]: https://github.com/hatam-abolghasemi/pickle/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/hatam-abolghasemi/pickle/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/hatam-abolghasemi/pickle/compare/v1.2.3...v1.3.0
 [1.2.3]: https://github.com/hatam-abolghasemi/pickle/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/hatam-abolghasemi/pickle/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/hatam-abolghasemi/pickle/compare/v1.2.0...v1.2.1
