@@ -22,7 +22,7 @@ serviceMonitor:
 | `pickle_push_conflicts_total` | Pushes where another cluster had pushed to the branch first (handled by pushing again on top) |
 | `pickle_last_push_timestamp_seconds` | Last successful push |
 | `pickle_watch_reconnects_total` | Normal watch reconnects (every 30–60 min per type) |
-| `pickle_resyncs_total` | Relists after an expired watch |
+| `pickle_resyncs_total` | Relists after an expired watch, or one that kept failing with the same error |
 | `pickle_resources_watched` | Types watched |
 | `pickle_resources_forbidden` | Types listed in `_unreadable.txt` |
 | `pickle_secret_encryption_enabled` | `1` with [encrypted Secret values](security.md#encrypted-values) on |

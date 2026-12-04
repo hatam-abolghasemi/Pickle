@@ -845,7 +845,7 @@
         "spec": {
           "id": 9,
           "title": "Resyncs in Range",
-          "description": "Full relists after a watch expired (410 Gone). A few are normal; many mean pickle keeps losing its watches.",
+          "description": "Full relists after a watch expired (410 Gone) or kept failing with the same error. A few are normal; many mean pickle keeps losing its watches.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -3458,7 +3458,7 @@
         "spec": {
           "id": 31,
           "title": "Resyncs in Range",
-          "description": "Full relists after a watch expired (410 Gone).",
+          "description": "Full relists after a watch expired (410 Gone) or kept failing with the same error.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -3638,7 +3638,7 @@
         "spec": {
           "id": 33,
           "title": "Backfill Progress",
-          "description": "Resource types listed so far, of all types to list. The backfill is slow on purpose.",
+          "description": "Resource types listed so far, of all types to list. The backfill is slow on purpose. A type whose list still fails after its retries never counts as done, so this can stay below the total until pickle restarts.",
           "links": [],
           "data": {
             "kind": "QueryGroup",

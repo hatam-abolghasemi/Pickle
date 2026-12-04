@@ -61,7 +61,7 @@ func (m *metrics) write(w http.ResponseWriter) {
 	g("pickle_push_conflicts_total", "Pushes that found another cluster had pushed first, and went again on top of it.", "counter", m.pushConflicts.Load())
 	g("pickle_last_push_timestamp_seconds", "Unix time of the last successful push.", "gauge", m.lastPush.Load())
 	g("pickle_watch_reconnects_total", "Watch streams reopened (normal, every 30-60 minutes per type).", "counter", m.watchReconnects.Load())
-	g("pickle_resyncs_total", "Full relists of a type after its watch expired (410 Gone).", "counter", m.resyncs.Load())
+	g("pickle_resyncs_total", "Full relists of a type after its watch expired (410 Gone) or kept failing with the same error.", "counter", m.resyncs.Load())
 	g("pickle_resources_watched", "Resource types being watched.", "gauge", m.resourcesWatched.Load())
 	g("pickle_resources_forbidden", "Discovered resource types pickle cannot read (listed in _unreadable.txt).", "gauge", m.resourcesForbidden.Load())
 	g("pickle_secret_encryption_enabled", "1 when Secret values are encrypted (encryption-cert is set).", "gauge", m.secretEncryption.Load())
