@@ -3822,7 +3822,7 @@
         "spec": {
           "id": 34,
           "title": "Watch Reconnects and Resyncs per Hour",
-          "description": "Reconnects are routine. Resyncs relist a whole type; a steady stream of them is the problem to look at.",
+          "description": "Reconnects are routine. Resyncs relist a whole type; a steady stream of them is the problem to look at. Resync list failures mean a type can't be listed and isn't mirrored; anything above zero for long is worth a look.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -3869,6 +3869,28 @@
                       }
                     },
                     "refId": "B",
+                    "hidden": false
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "prometheus",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum(rate(pickle_resync_list_failures_total{cluster=~\"$cluster\"}[$__rate_interval])) * 3600",
+                        "legendFormat": "resync list failures",
+                        "range": true,
+                        "instant": false
+                      }
+                    },
+                    "refId": "C",
                     "hidden": false
                   }
                 }
@@ -3988,6 +4010,22 @@
                         "id": "color",
                         "value": {
                           "fixedColor": "orange",
+                          "mode": "fixed"
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "matcher": {
+                      "id": "byName",
+                      "scope": "series",
+                      "options": "resync list failures"
+                    },
+                    "properties": [
+                      {
+                        "id": "color",
+                        "value": {
+                          "fixedColor": "red",
                           "mode": "fixed"
                         }
                       }

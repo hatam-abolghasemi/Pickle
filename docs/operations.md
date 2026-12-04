@@ -23,6 +23,7 @@ serviceMonitor:
 | `pickle_last_push_timestamp_seconds` | Last successful push |
 | `pickle_watch_reconnects_total` | Normal watch reconnects (every 30–60 min per type) |
 | `pickle_resyncs_total` | Relists after an expired watch, or one that kept failing with the same error |
+| `pickle_resync_list_failures_total` | Relist attempts that failed and are retried with backoff (10s up to 2m); while it rises, a type can't be listed and isn't mirrored |
 | `pickle_resources_watched` | Types watched |
 | `pickle_resources_forbidden` | Types listed in `_unreadable.txt` |
 | `pickle_secret_encryption_enabled` | `1` with [encrypted Secret values](security.md#encrypted-values) on |
@@ -54,6 +55,12 @@ serviceMonitor:
   expr: increase(pickle_resyncs_total[1h]) > 20
   annotations:
     summary: "pickle on {{ $labels.cluster }} keeps losing its watches"
+
+- alert: PickleTypeNotListable
+  expr: increase(pickle_resync_list_failures_total[10m]) > 0
+  for: 15m
+  annotations:
+    summary: "pickle on {{ $labels.cluster }} can't list a type, so it isn't mirrored; see 'resync list failed' in the logs"
 
 - alert: PickleSecretsNotEncrypted
   expr: increase(pickle_secret_encryption_failures_total[1h]) > 0

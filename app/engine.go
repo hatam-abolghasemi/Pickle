@@ -644,6 +644,10 @@ func (e *engine) resync(ctx context.Context, r *resource) string {
 		rv, seen, err := e.listAll(ctx, r, "", true)
 		if err != nil {
 			done()
+			if ctx.Err() != nil {
+				return ""
+			}
+			e.m.resyncListFailures.Add(1)
 			slog.Warn("resync list failed; retrying", "resource", r.id(), "err", err, "in", delay)
 			sleepCtx(ctx, delay)
 			delay = min(delay*2, resyncMaxDelay)

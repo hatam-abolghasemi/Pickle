@@ -6,6 +6,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [1.3.1] - 2026-12-04
 
+### Added
+
+- `pickle_resync_list_failures_total` counts relist attempts that failed and are retried. A type that can't be listed, e.g. behind a broken conversion webhook or a down aggregated API, isn't mirrored, and showed up only in the logs: `pickle_resyncs_total` counts a relist once, however long it keeps failing. The dashboard shows it in *Watch Reconnects and Resyncs per Hour*, and [docs/operations.md](docs/operations.md#metrics) has an example alert, `PickleTypeNotListable`.
+
 ### Fixed
 
 - A list that fails during the backfill is retried, up to 5 times over about five minutes, before the backfill is complete. One failed request left all existing objects of a type out of the repo until the next restart. A type that still fails is logged as `backfill incomplete` and doesn't count in `pickle_backfill_types_done`. ([#17](https://github.com/hatam-abolghasemi/pickle/pull/17), thanks [@Panahifarah](https://github.com/Panahifarah))

@@ -98,6 +98,9 @@ func TestResyncRetriesWithBackoff(t *testing.T) {
 	if got := e.m.resyncs.Load(); got != 1 {
 		t.Errorf("resyncs = %d, want 1", got)
 	}
+	if got := e.m.resyncListFailures.Load(); got != 5 {
+		t.Errorf("resync list failures = %d, want 5", got)
+	}
 }
 
 func TestResyncDoesNotHoldReleaseWhileWaiting(t *testing.T) {
