@@ -624,17 +624,29 @@ func (e *engine) consume(ctx context.Context, r *resource, w watch.Interface, rv
 	return rv, watchClosed
 }
 
+// resyncRetryDelay is the wait after the first failed resync list; it doubles
+// on each failure up to resyncMaxDelay.
+var (
+	resyncRetryDelay = 10 * time.Second
+	resyncMaxDelay   = maxWatchBackoff
+)
+
 // resync relists a whole type (paginated, rate-limited) and drops files of objects
 // that no longer exist. Returns the resourceVersion to watch from.
+// A failed list is retried with backoff. Each attempt is a burst of its own
+// (working), so a memory release can run while resync waits to retry.
 func (e *engine) resync(ctx context.Context, r *resource) string {
 	defer soon()
-	defer working()()
 	e.m.resyncs.Add(1)
+	delay := resyncRetryDelay
 	for ctx.Err() == nil {
+		done := working()
 		rv, seen, err := e.listAll(ctx, r, "", true)
 		if err != nil {
-			slog.Warn("resync list failed; retrying", "resource", r.id(), "err", err)
-			sleepCtx(ctx, 10*time.Second)
+			done()
+			slog.Warn("resync list failed; retrying", "resource", r.id(), "err", err, "in", delay)
+			sleepCtx(ctx, delay)
+			delay = min(delay*2, resyncMaxDelay)
 			continue
 		}
 		e.mu.Lock()
@@ -647,6 +659,7 @@ func (e *engine) resync(ctx context.Context, r *resource) string {
 			}
 		}
 		e.mu.Unlock()
+		done()
 		return rv
 	}
 	return ""
