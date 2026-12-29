@@ -1,0 +1,35 @@
+{{- if and .Values.rbac.create .Values.admissionPolicy.enabled (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy") }}
+# The wildcard in the ClusterRole also covers exec, port-forward and proxy,
+# which some Kubernetes versions allow with "get". RBAC can't subtract them.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "pickle.fullname" . }}-read-only
+  labels:
+    {{- include "pickle.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CONNECT]
+        resources: [pods/exec, pods/attach, pods/portforward, pods/proxy, services/proxy, nodes/proxy]
+  matchConditions:
+    - name: pickle
+      expression: request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ include "pickle.serviceAccountName" . }}"
+  validations:
+    - expression: "false"
+      message: pickle only reads objects; it never connects to pods, services or nodes
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "pickle.fullname" . }}-read-only
+  labels:
+    {{- include "pickle.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "pickle.fullname" . }}-read-only
+  validationActions: [Deny]
+{{- end }}

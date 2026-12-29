@@ -110,6 +110,8 @@ sudo kubectl -n pickle create secret generic pickle-git --from-file=ssh-privatek
 sudo kubectl apply -f k8s/
 ```
 
+Before Kubernetes 1.30, delete the two `k8s/validatingadmissionpolicy*.yaml` files first; that API isn't there yet.
+
 ### Watch the jar fill up
 
 ```bash

@@ -27,6 +27,10 @@ data:
   PICKLE_METADATA_WATCH: {{ join "," .Values.config.metadataWatch | quote }}
   PICKLE_EXCLUDE_SECRET_TYPES: {{ join "," .Values.config.excludeSecretTypes | quote }}
   PICKLE_MIRROR_OWNED_BY: {{ join "," .Values.config.mirrorOwnedBy | quote }}
+  {{- with .Values.config.ignoreChanges }}
+  PICKLE_IGNORE_CHANGES: {{ join "," . | quote }}
+  {{- end }}
+  PICKLE_METRICS_TOP_OBJECTS: {{ .Values.config.metricsTopObjects | quote }}
   PICKLE_PAGE_SIZE: {{ .Values.config.pageSize | quote }}
   PICKLE_PAGE_PAUSE: {{ .Values.config.pagePause | quote }}
   PICKLE_QPS: {{ .Values.config.qps | quote }}

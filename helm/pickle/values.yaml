@@ -39,7 +39,7 @@ secrets:
 
 config:
   # Commit once changes have been quiet this long...
-  commitDelay: 10s
+  commitDelay: 5s
   # ...but never later than this after the first pending change.
   commitMaxDelay: 1m
   # New types are picked up from CRD/APIService events. Set e.g. 30m to also
@@ -71,6 +71,12 @@ config:
   # Empty list: every owned object is skipped.
   mirrorOwnedBy:
     - SealedSecret.bitnami.com
+  # Fields whose changes alone aren't worth a commit: Kind:/json/pointer. The
+  # field stays in the file, refreshed when anything else in the object changes.
+  ignoreChanges: []
+  # - ConfigMap:/metadata/annotations/example.com~1heartbeat
+  # Objects named in each of the largest and most often changing metrics; 0 for none.
+  metricsTopObjects: 20
   pageSize: 50
   pagePause: 200ms
   qps: 5
@@ -96,6 +102,12 @@ serviceAccount:
 
 rbac:
   create: true
+
+# Refuse exec, attach, port-forward and proxy connections made with pickle's
+# ServiceAccount, which the wildcard read role would otherwise cover.
+# Kubernetes 1.30 or newer; skipped on older clusters. Needs rbac.create.
+admissionPolicy:
+  enabled: true
 
 service:
   enabled: true
