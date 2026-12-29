@@ -11,7 +11,7 @@ sudo kubectl -n pickle rollout restart deploy/pickle
 | `PICKLE_CLUSTER` | required | Root directory in the repo (`a-z 0-9 -`), one per cluster: a directory another cluster has claimed is refused |
 | `PICKLE_GIT_URL` | required | `git@host:path`, `ssh://...` or `https://...`, never with credentials in it |
 | `PICKLE_GIT_BRANCH` | `main` | Created on first push |
-| `PICKLE_COMMIT_DELAY` | `10s` | Commit once changes have been quiet this long |
+| `PICKLE_COMMIT_DELAY` | `5s` | Commit once changes have been quiet this long. While changes keep coming, each commit waits longer than the last, up to `PICKLE_COMMIT_MAX_DELAY`; see [Committing](how-it-works.md#committing) |
 | `PICKLE_COMMIT_MAX_DELAY` | `1m` | Commit at the latest this long after the first pending change |
 | `PICKLE_COLOR` | empty | Marker before every commit subject: `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `brown`, `black` or `white` (🔴🟠🟡🟢🔵🟣🟤⚫⚪) |
 | `PICKLE_EXCLUDE` | empty | Types never mirrored; see [Excluding](#excluding) |
@@ -19,11 +19,13 @@ sudo kubectl -n pickle rollout restart deploy/pickle
 | `PICKLE_METADATA_WATCH` | `core/pods,apps/replicasets,batch/jobs` | Types watched as metadata only: owned objects are skipped without reading their spec and status, objects without an owner are read whole. For types whose objects nearly always have an owner and change all the time. Empty: every type is read whole |
 | `PICKLE_EXCLUDE_SECRET_TYPES` | `helm.sh/release.v1` | Secret types never mirrored, e.g. `kubernetes.io/tls`; see [Excluding](#excluding). Empty: every type is mirrored |
 | `PICKLE_MIRROR_OWNED_BY` | `SealedSecret.bitnami.com` | Owner kinds whose objects are mirrored anyway; see [Owned objects](#owned-objects). Empty: every owned object is skipped |
+| `PICKLE_IGNORE_CHANGES` | empty | Fields whose changes alone don't cause a commit; see [Ignoring changes](#ignoring-changes) |
+| `PICKLE_METRICS_TOP_OBJECTS` | `20` | Objects named in each of the `pickle_object_*` [metrics](operations.md#metrics). `0`: none |
 | `PICKLE_REDISCOVERY_INTERVAL` | `off` | Optional timer for picking up new types; at least `1m` |
 | `PICKLE_PAGE_SIZE` | `50` | Objects per LIST page |
 | `PICKLE_PAGE_PAUSE` | `200ms` | Pause between pages |
 | `PICKLE_QPS` / `PICKLE_BURST` | `5` / `10` | API rate limit |
-| `PICKLE_GIT_COMPACT_EVERY` | `256` | Commits between local store compactions (local only, no network) |
+| `PICKLE_GIT_COMPACT_EVERY` | `256` | Commits between local store compactions (local only, no network); 4,096 loose objects trigger one too |
 | `PICKLE_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `PICKLE_METRICS_ADDR` | `:9090` | `/metrics` and `/healthz` |
 | `PICKLE_GIT_SSH_USER` | `git` | |
@@ -91,6 +93,26 @@ config:
 ```
 
 Mirrored files never carry `ownerReferences`. Set it to empty to skip every owned object, as in 1.2.1 and earlier.
+
+## Ignoring changes
+
+Some controllers keep rewriting one field, such as a heartbeat annotation, and each time costs a commit. `PICKLE_IGNORE_CHANGES` lists such fields as `Kind:/path/to/field`, with the kind written as in `PICKLE_EXCLUDE` and the path as a [JSON Pointer](https://datatracker.ietf.org/doc/html/rfc6901): `/` inside a key is `~1`, `~` is `~0`, and `*` stands for every item of a list or key of a map.
+
+```yaml
+PICKLE_IGNORE_CHANGES: "ConfigMap:/metadata/annotations/example.com~1heartbeat,Widget.example.com:/spec/items/*/lastSeen"
+```
+
+With Helm:
+
+```yaml
+config:
+  ignoreChanges:
+    - ConfigMap:/metadata/annotations/example.com~1heartbeat
+```
+
+The field stays in the file, so it can still be applied as it is. Its value is from the last time anything else in the object changed, so list only fields that a controller sets again by itself. `/spec`, `/data` or `/metadata` as a whole are refused: to drop a type altogether, exclude it.
+
+To find them, look at the most often changing objects on the dashboard's Jar Size tab, then at the file's history: `git log -p -- <cluster>/<object>`.
 
 ## Git credentials
 

@@ -3,12 +3,13 @@
 ## Access
 
 - **Read everything, write nothing.** The ClusterRole is `get`, `list`, `watch` on every resource, so new CRDs are covered automatically.
+- **No way into pods.** That wildcard also covers `pods/exec`, `pods/attach`, `pods/portforward` and the `proxy` subresources, and RBAC can't subtract them. Before Kubernetes 1.35, `get` was enough to exec into any pod over a WebSocket; `nodes/proxy` still reaches the kubelet with it. A ValidatingAdmissionPolicy, `pickle-read-only`, refuses these connections to pickle's ServiceAccount and to no one else. It needs Kubernetes 1.30 or newer. See [the trade-off](#the-trade-off) for what is left.
 - **No silent gaps.** Types pickle can't read are listed in `<cluster>/_unreadable.txt`.
 - **Hardened pod:** non-root, distroless, read-only filesystem, no capabilities, `RuntimeDefault` seccomp, single replica.
 
 ## Secrets
 
-Values are masked in memory, before rendering, so they never touch disk or Git, unless you turn on [encrypted values](#encrypted-values). Masking fails closed: only `apiVersion`, `kind`, `metadata`, `type`, `immutable` and `data` are written, so a field pickle doesn't know about can never carry a value into Git.
+Values are masked in memory, before rendering, so they never touch disk or Git, unless you turn on [encrypted values](#encrypted-values). Masking fails closed: only `apiVersion`, `kind`, `metadata`, `type`, `immutable` and `data` are written, so a field pickle doesn't know about can never carry a value into Git. Annotations that repeat the values, such as the last-applied copies kubectl, kapp and Rancher keep, are dropped from Secrets.
 
 With a fingerprint key (`fingerprint-key` in the `pickle-git` Secret), each value becomes `****:` plus the first 12 hex digits of its HMAC-SHA256 under that key:
 
@@ -218,7 +219,7 @@ rm -rf /dev/shm/pickle-backup
 
 ## The trade-off
 
-Pickle's ServiceAccount can read Secret values from the API, even though pickle never writes them anywhere unencrypted. Anyone able to run code in the pod could use that. To narrow it:
+Pickle's ServiceAccount can read Secret values and pod logs from the API, even though pickle never writes Secret values anywhere unencrypted. Anyone able to run code in the pod could use that. Its token is also accepted by the kubelets themselves, on port 10250, which the admission policy doesn't see; the NetworkPolicy below closes that path from the pod. To narrow it:
 
 - Allow only cluster admins to `exec` into or modify the `pickle` namespace.
 - Enable the chart's NetworkPolicy (`networkPolicy.enabled`), which limits the pod to the API server, your Git host and DNS.
@@ -226,7 +227,8 @@ Pickle's ServiceAccount can read Secret values from the API, even though pickle 
 
 ## Also
 
-- ConfigMaps are mirrored as-is, so a password stored in one ends up in Git.
+- Only Secrets are masked. Everything else is mirrored as-is, so a password in a ConfigMap, in a container's `env` value or in an Argo CD Application's Helm parameters ends up in Git.
+- Whoever can push to the jar repo can change what you'd restore from it, encrypted values included: anyone with the certificate can encrypt. Protect the branch so that only pickle's keys can push. When a commit pickle didn't make changes this cluster's directory, pickle puts the directory back with its next push, notes `undo changes made outside pickle` in the commit subject and logs a warning. Until then, and in older commits, the change is there. Other directories are never touched.
 - The repo maps your whole infrastructure. Keep it private.
 - Prefer a deploy key scoped to one repo over a personal token.
 - Credentials never go in the URL: pickle refuses a `PICKLE_GIT_URL` containing a username, password or token, and refuses to send a token over plain `http://`.
@@ -234,5 +236,5 @@ Pickle's ServiceAccount can read Secret values from the API, even though pickle 
 ## Supply chain
 
 - Release images are built with SBOM and provenance attestations.
-- Every GitHub Action is pinned to a commit SHA; Dependabot keeps the pins current.
+- Every GitHub Action is pinned to a commit SHA.
 - CI runs `govulncheck` on every change.

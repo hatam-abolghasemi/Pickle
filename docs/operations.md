@@ -21,6 +21,18 @@ serviceMonitor:
 | `pickle_push_failures_total` | Failed push cycles (retried) |
 | `pickle_push_conflicts_total` | Pushes where another cluster had pushed to the branch first (handled by pushing again on top) |
 | `pickle_last_push_timestamp_seconds` | Last successful push |
+| `pickle_pushed_bytes_total` | Git data sent, before the server repacks it |
+| `pickle_jar_bytes` | Size of the mirrored files, uncompressed and without history |
+| `pickle_changes_ignored_total` | Changes left out because only fields in [`PICKLE_IGNORE_CHANGES`](configuration.md#ignoring-changes) changed |
+| `pickle_oldest_pending_change_seconds` | Age of the oldest change not in Git yet; `0` when Git holds everything |
+| `pickle_capture_delay_seconds_sum` / `_count` | Time from a change being seen to it being pushed / changes pushed |
+| `pickle_changes_total` | Changes pushed, deletions left out, by `source`: `gitops` (Argo CD, Flux), `helm`, `direct` (kubectl and UIs, run by a person or a pipeline) or `other`, mostly controllers |
+| `pickle_gitops_overrides_total` | Direct changes to objects that Argo CD or Flux manages |
+| `pickle_objects_by_origin` | Objects in the repo by `origin`: `gitops`, `helm`, or `none` when nothing shows they are defined anywhere else |
+| `pickle_namespaces_tracked` | Namespaces with an object in the repo |
+| `pickle_type_changes_total` / `_type_pushed_bytes_total` | Changes pushed / compressed bytes of their files, by `resource` type |
+| `pickle_object_bytes` / `_object_lines` | The largest / longest files, by `object` (its path under `<cluster>/`) |
+| `pickle_object_changes_total` / `_object_pushed_bytes_total` | Commits / compressed bytes of the files that change most often, with recent changes counting more |
 | `pickle_watch_reconnects_total` | Normal watch reconnects (every 30–60 min per type) |
 | `pickle_resyncs_total` | Relists after an expired watch, or one that kept failing with the same error |
 | `pickle_resync_list_failures_total` | Relist attempts that failed and are retried with backoff (10s up to 2m); while it rises, a type can't be listed and isn't mirrored |
@@ -33,9 +45,11 @@ serviceMonitor:
 | `pickle_go_memory_mapped_bytes` / `_released_bytes` | Memory mapped by the Go runtime / already returned to the OS |
 | `pickle_go_goroutines` | About one per watched type |
 
+The `pickle_object_*` metrics name at most `PICKLE_METRICS_TOP_OBJECTS` objects each, so neither they nor the memory behind them grow with the cluster. They show object names to whoever can read `/metrics`; set it to `0` to leave them out. Changes are counted from when pickle started, except those of the backfill that first fills an empty directory.
+
 ### Dashboard
 
-[`dashboards/pickle.json`](../dashboards/pickle.json) is a Grafana dashboard (Grafana 13, v2 dashboard schema) with tabs for the overview, Git, the Kubernetes API, Secrets and pickle's own runtime. Import it under **Dashboards → New → Import**, then pick your Prometheus or Mimir data source and the cluster. The memory and CPU panels also need cAdvisor metrics, joined to pickle on the `namespace` and `pod` labels your scrape config adds.
+[`dashboards/pickle.json`](../dashboards/pickle.json) is a Grafana dashboard (Grafana 13, v2 dashboard schema) with tabs for the overview, the value pickle adds (coverage, how far Git is behind, changes made outside GitOps), Git, what makes the jar grow, the Kubernetes API, Secrets and pickle's own runtime. Import it under **Dashboards → New → Import**, then pick your Prometheus or Mimir data source and the cluster. The memory and CPU panels also need cAdvisor metrics, joined to pickle on the `namespace` and `pod` labels your scrape config adds.
 
 ### Alerts
 
@@ -70,6 +84,15 @@ serviceMonitor:
 
 A quiet cluster has an old last-push time; that's normal. `PickleNotPushing` fires only on actual failures.
 
+## Repo size
+
+History grows with the number of commits more than with the size of the objects: Git stores a small change to a large file as a small delta once the server has repacked. In a simulation, a commit with one changed object took about 600 bytes after a repack and each further object in it about 130, so a cluster that never stops changing adds about 0.3 GB a year at one commit a minute.
+
+- Find what keeps changing on the dashboard's Jar Size tab, then [ignore the field](configuration.md#ignoring-changes) or [exclude the type](configuration.md#excluding).
+- Until it repacks, the Git server holds every pushed object whole, trees of large namespaces included, which is many times more. GitLab repacks through its repository housekeeping; on a plain Git server, run `git gc` in the repo now and then.
+- To read a large jar, a clone without history is enough: `git clone --depth 1`. For one cluster with its history, `git clone --filter=blob:none --sparse`, then `git sparse-checkout set <cluster>`.
+- Clusters can also use a branch each (`PICKLE_GIT_BRANCH`), so a clone of one holds nothing of the others. The server stores the same amount either way.
+
 ## Logs
 
 ```bash
@@ -92,7 +115,7 @@ sudo kubectl -n pickle logs -f deploy/pickle
 
 ## Troubleshooting
 
-**`_unreadable.txt` appeared.** Each line names a type and why. `forbidden`: a policy or ClusterRole blocks it. `discovery failed`: an aggregated API (e.g. metrics-server) is down. Once fixed, the type is picked up as soon as its APIService reports a change (or at the next `PICKLE_REDISCOVERY_INTERVAL`, if set) and the file disappears. For an authorization change that no object reflects, restart pickle or set an interval.
+**`_unreadable.txt` appeared.** Each line names a type and why. `forbidden`: a policy or ClusterRole blocks it. `discovery failed`: an aggregated API (e.g. metrics-server) is down. `watch forbidden`: the type can be listed but not watched. Once fixed, a type is picked up within 5 minutes and the file disappears, except for a type that was `forbidden` at startup: no object reflects an authorization change, so restart pickle or set `PICKLE_REDISCOVERY_INTERVAL`.
 
 **`mirrors another cluster (kube-system UID ...)`.** Pickle exits because `<cluster>/` in the repo belongs to a different cluster: two installs share one `PICKLE_CLUSTER`. Give each cluster its own name. If the directory really is this cluster's (the cluster was rebuilt, so `kube-system` has a new UID), delete `<cluster>/_cluster-id.txt` from the repo and restart pickle; it claims the directory again on its next start.
 
@@ -114,10 +137,12 @@ sudo kubectl -n pickle logs -f deploy/pickle
 
 Requests 20m CPU / 48Mi, limits 500m / 128Mi.
 
-Pickle keeps two 32-byte hashes per object, not the objects, and of the Git repo only the head's root tree and its own cluster's directory. The rest of its memory is the Go runtime and client-go (a floor of roughly 15 MiB), a git object cache capped at 2 MiB, and short bursts during backfill, relists and pushes. Pickle doesn't wait for the GC or `GOMEMLIMIT` to give memory back: once work has been quiet for 5 seconds and nothing is in flight (a push, a relist, a rediscovery or the backfill), freed heap over 1 MiB goes back to the OS at once; under events that never pause, at least every 30 seconds. Nothing runs between bursts, so an idle pickle sits at its live heap. `GOGC` defaults to 50 and `GOMEMLIMIT` to 90% of the container's memory limit, read from its cgroup, as a safety net only.
+Pickle keeps two 32-byte hashes and the file path per object, not the objects: about 5 MiB of heap for 27,000 objects. That is what tells it, without asking the API server or Git, whether an event changed anything. The object itself is dropped as soon as its file is written. The rest of its memory is the Go runtime and client-go (a floor of roughly 15 MiB), a git object cache capped at 2 MiB, and short bursts during backfill, relists and pushes. A push sends its objects one at a time, so its size doesn't matter. Pickle doesn't wait for the GC or `GOMEMLIMIT` to give memory back: once work has been quiet for 5 seconds and nothing is in flight (a push, a relist, a rediscovery or the backfill), freed heap over 1 MiB goes back to the OS at once; under events that never pause, at least every 30 seconds. Nothing runs between bursts, so an idle pickle sits at its live heap. `GOGC` defaults to 50 and `GOMEMLIMIT` to 90% of the container's memory limit, read from its cgroup, as a safety net only.
 
 None of the Git work grows with the repo or with the number of clusters sharing the branch, except the first download at startup, which is streamed through a file and indexed in a few MiB. In a test repo of four clusters and 52,000 files (a 31 MiB pack), the startup clone peaked at 21 MiB of heap and each sync cycle at 7 MiB. Big list pages are the other burst: CustomResourceDefinitions, often hundreds of KiB each, are listed 5 per page whatever `PICKLE_PAGE_SIZE` says.
 
-The container's working set also counts the kernel's page cache of the files pickle writes into the `emptyDir`: the mirrored YAML and git's objects. Pickle hands those pages back once the kernel has written them to disk: after its writeback window (`dirty_expire_centisecs` + `dirty_writeback_centisecs` from `/proc/sys/vm`, 35 seconds by default) following a push, and after reading the repo at startup, so they don't pile up with the size of the cluster. Compare `container_memory_rss` with `pickle_go_heap_live_bytes` to see what pickle itself holds.
+The container's working set also counts what the kernel holds for the files pickle writes into the `emptyDir`: their page cache, and an inode and directory entry of about 1.3 KiB for each file, however small. So pickle keeps few files. A mirrored file is on disk only until its change is pushed, and Git's objects are packed together: a big commit is one pack, and loose objects are packed once there are 4,096. Page cache is handed back once the kernel has written the files to disk: after its writeback window (`dirty_expire_centisecs` + `dirty_writeback_centisecs` from `/proc/sys/vm`, 35 seconds by default) following a push. Both pile up while a first backfill waits to be pushed, and the kernel takes them back when the pod nears its limit.
+
+To see which part grows, compare `container_memory_working_set_bytes`, the total, with `container_memory_rss`, what pickle itself holds, and `pickle_go_heap_live_bytes`, the part of that in use.
 
 [Encrypted Secret values](security.md#encrypted-values) cost nothing while values don't change: an unchanged Secret is recognized from its fingerprints, without reading its file or encrypting. A new or changed value costs about 0.4 ms of CPU with a 4096-bit key. Turning encryption on, or changing the certificate, encrypts every value once: a cluster with 20,000 Secret values spends about 8 CPU-seconds on it, spread over the backfill.

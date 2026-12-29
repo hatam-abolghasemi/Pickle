@@ -4,9 +4,9 @@
 
 1. **Claim** `<cluster>/` by writing the UID of the cluster's `kube-system` namespace to `<cluster>/_cluster-id.txt`. If the directory already holds another cluster's UID, pickle exits: two clusters with the same `PICKLE_CLUSTER` would delete each other's files. See [Committing](#committing).
 2. **Discover** every resource type that supports `list` and `watch`, minus noise, subresources and `PICKLE_EXCLUDE`.
-3. **Probe** each type with a 1-item `LIST`. Failures are skipped and listed in `<cluster>/_unreadable.txt` with the reason.
+3. **Probe** each type with a 1-item `LIST`. Failures are listed in `<cluster>/_unreadable.txt` with the reason. One that may pass, such as a timeout, is tried again after the backfill, from every 10 seconds up to every 5 minutes, until the type is mirrored.
 4. **Watch** each readable type cluster-wide, from now on. Types in `PICKLE_METADATA_WATCH` (Pods, ReplicaSets and Jobs by default) are watched and listed as metadata only: an object with an owner is skipped from its metadata alone, one without is read whole with a `GET`.
-5. **Backfill** existing objects: one list per type across all namespaces, cluster-scoped types first, `PICKLE_PAGE_SIZE` per page with `PICKLE_PAGE_PAUSE` between pages, at most `PICKLE_QPS` requests per second. Objects in `PICKLE_EXCLUDE_NAMESPACES` are skipped. A list that outlives etcd's compaction window (its continue token expires) is redone namespace by namespace. A list that fails is retried after every other type, up to 5 times over about 5 minutes; a type that still fails is logged as `backfill incomplete`, and its existing objects are mirrored only when they change or after a restart. `_secrets-referenced.txt` files are written once the backfill is complete, never from a partial view.
+5. **Backfill** existing objects: one list per type across all namespaces, cluster-scoped types first, `PICKLE_PAGE_SIZE` per page with `PICKLE_PAGE_PAUSE` between pages, at most `PICKLE_QPS` requests per second. Objects in `PICKLE_EXCLUDE_NAMESPACES` are skipped. A list that outlives etcd's compaction window (its continue token expires) is redone namespace by namespace. A list that fails is retried after every other type, up to 5 times over about 5 minutes; a type that still fails is logged as `backfill incomplete` and relisted after the backfill, at most 2 minutes apart, until it works. `_secrets-referenced.txt` files are written once the backfill is complete, never from a partial view.
 6. **Clean up** files of objects deleted while pickle was down (only for fully listed types, so a permission hiccup never wipes files), and files of anything now excluded.
 7. **Push** an `initial sync complete` commit.
 
@@ -17,8 +17,10 @@ Afterwards:
 - Watches reconnect every 30–60 minutes from the last seen resourceVersion. A reconnect is one request, not a relist.
 - An expired watch (`410 Gone`) triggers a full relist of that type.
 - Any change to a CustomResourceDefinition or APIService triggers a rediscovery 5 seconds later, so new CRDs are picked up within seconds and nothing polls for them. Set `PICKLE_REDISCOVERY_INTERVAL` to also rediscover on a timer.
+- A watch that is refused (`forbidden`) is retried, up to 2 minutes apart, and its type is listed in `_unreadable.txt` until it works.
+- While a type fails its probe with an error that may pass, or an API group fails discovery, both are tried again up to every 5 minutes. A group that is down keeps its watches and files.
 
-Nothing runs on a timer while the cluster is quiet: no commit ticks and no discovery polling.
+Nothing runs on a timer while the cluster is quiet and every type is readable: no commit ticks and no discovery polling.
 
 ## Normalization
 
@@ -31,6 +33,7 @@ Kept: `apiVersion`, `kind`, `name`, `namespace`, `labels`, `annotations`, and th
 | `managedFields` | used for the header, then dropped |
 | `finalizers`, `ownerReferences` | would block deletes or point at missing UIDs |
 | `last-applied-configuration` annotation | duplicate of the object |
+| annotations that repeat a Secret's values (Secrets only) | the values, unmasked |
 | `argocd.argoproj.io/refresh` annotation, Application `operation` | one-shot Argo CD requests the controller clears |
 | `deployment.kubernetes.io/revision`, `pv.kubernetes.io/*`, `volume.kubernetes.io/selected-node` | controller bookkeeping |
 | Service `clusterIP(s)`, except `None` | allocated per cluster |
@@ -90,6 +93,8 @@ The header is only refreshed when the rest of the file changes. Some controllers
 
 A commit only holds net changes against the commit before it. An object that changes and changes back between two commits, such as an Application with a sync or refresh request that Argo CD clears seconds later, is left as it was committed, header included. Secrets masked without a [fingerprint key](security.md#secrets) are the exception: their header is the only sign a value changed, so it is always written.
 
+Fields listed in [`PICKLE_IGNORE_CHANGES`](configuration.md#ignoring-changes) don't count as a change either.
+
 For changes outside Argo CD, the user, source IP and the RBAC binding that allowed the change aren't stored on objects; only API server audit logs have them.
 
 ## Skipped
@@ -113,6 +118,7 @@ For changes outside Argo CD, the user, source IP and the RBAC binding that allow
 ```
 
 - Lowercase; characters outside `a-z 0-9 . -` become `_` (`system:view` → `clusterrole-system_view.yaml`).
+- Objects whose names would give the same file, like ClusterRoles `system:view` and `system_view` or `Admin` and `admin`, each get their own: the first keeps the plain name, the others end in `~` and a hash of their name (`clusterrole-system_view~34d530fe.yaml`). The file's own `metadata.name` says whose it is, so files are never renamed. A name too long for a file name is cut and ends the same way.
 - `_cluster` can't collide with a namespace, since namespaces can't contain `_`.
 - Helper files end in `.txt`, so `kubectl apply -R` ignores them.
 
@@ -120,14 +126,18 @@ When two API groups define the same kind, the first keeps the short prefix (`cer
 
 ## Committing
 
-A change wakes the committer, which waits until changes have been quiet for `PICKLE_COMMIT_DELAY`, but never longer than `PICKLE_COMMIT_MAX_DELAY` after the first one. A Helm upgrade touching 30 objects becomes one commit. Then: fetch the remote head and build a commit on top of it that rewrites only the trees along pickle's changed paths, so a commit costs the same in a small repo as in a huge one. If another cluster pushed in between, pickle takes the new remote head, puts its own `<cluster>/` directory on top and pushes again after a short random pause; since each cluster only ever writes its own directory, this never needs a merge and never touches another cluster's files. Every cycle checks `<cluster>/_cluster-id.txt` in the remote head first: if another cluster has claimed the directory, pickle stops without pushing rather than replace that cluster's files with its own. Other failures (Git host unreachable, auth) are retried with backoff, up to 5 minutes. On `SIGTERM`, pickle pushes once more before exiting.
+A change wakes the committer, which waits until changes have been quiet for `PICKLE_COMMIT_DELAY` (5 seconds). A Helm upgrade touching 30 objects becomes one commit. While changes keep coming, each commit waits longer than the one before, 5 seconds, then 15, then a minute, so a lone change is in Git within seconds and a cluster that never settles gets one commit a minute instead of a stream of them. After a minute without changes the wait is 5 seconds again. No change is ever held longer than `PICKLE_COMMIT_MAX_DELAY` (a minute), and none is skipped: waiting only decides how many changes share a commit. An object that changed ten times in between is committed once, as it is at the end.
+
+Then: fetch the remote head and build a commit on top of it that rewrites only the trees along pickle's changed paths, so a commit costs the same in a small repo as in a huge one. If another cluster pushed in between, pickle takes the new remote head, puts its own `<cluster>/` directory on top and pushes again after a short random pause; since each cluster only ever writes its own directory, this never needs a merge and never touches another cluster's files. Every cycle checks `<cluster>/_cluster-id.txt` in the remote head first: if another cluster has claimed the directory, pickle stops without pushing rather than replace that cluster's files with its own. Other failures (Git host unreachable, auth) are retried with backoff, up to 5 minutes. On `SIGTERM`, pickle pushes once more before exiting.
 
 ## Local clone
 
-The clone is shallow and sparse. Several clusters can share one branch, but pickle only ever reads the remote head's root tree and its own `<cluster>/` directory: that is all it needs to build the next commit on. So the first download, a depth-1 pack of the whole branch, is streamed to a temporary file and indexed with a few dozen bytes per object; only the head commit, its root tree and `<cluster>/` are kept, and only `<cluster>/` is written to the working tree. Other clusters' directories stay referenced by hash in the root tree, never stored, read or walked. History is never downloaded, kept on disk or held in memory, however long the shared branch gets.
+The clone is shallow and sparse. Several clusters can share one branch, but pickle only ever reads the remote head's root tree and its own `<cluster>/` directory: that is all it needs to build the next commit on. So the first download, a depth-1 pack of the whole branch, is streamed to a temporary file and indexed with a few dozen bytes per object; only the head commit, its root tree and `<cluster>/` are kept. Nothing is checked out. Other clusters' directories stay referenced by hash in the root tree, never stored, read or walked. History is never downloaded, kept on disk or held in memory, however long the shared branch gets.
 
-After that, every fetch is incremental: pickle tells the server which commits it has and receives only what other clusters committed since, not the whole tree again. Every push sends only the objects along the paths the commit changed, found by comparing trees from the root and skipping every directory whose hash didn't change. So the cost of a sync cycle follows the size of the change, not the size of the repo or the number of clusters on the branch. If the branch's history was rewritten and the server no longer has any commit pickle knows, pickle downloads the new head afresh (as on the first start) rather than the rewritten history.
+There is no working copy. A mirrored file is on disk only from the moment its object changes until the change is pushed; after that Git has it, and pickle reads it back from its local store in the rare case it needs it. Files still there after a restart are changes that weren't pushed, and are pushed next.
 
-Each cycle still leaves a few objects behind: the packs fetched, and earlier commits. Every `PICKLE_GIT_COMPACT_EVERY` commits, pickle copies what it reads (the head, its root tree and `<cluster>/`) into a new store next to the old one, swaps it in and deletes the old one. This touches nothing but local files. If anything fails, the old store is kept. Without this, the store would slowly fill the `emptyDir` until the pod is evicted.
+After the first download, every fetch is incremental: pickle tells the server which commits it has and receives only what other clusters committed since, not the whole tree again, and of that it stores only the new head commit and root tree. Every push sends only the objects along the paths the commit changed, found by comparing trees from the root and skipping every directory whose hash didn't change. So the cost of a sync cycle follows the size of the change, not the size of the repo or the number of clusters on the branch. If the branch's history was rewritten and the server no longer has any commit pickle knows, pickle downloads the new head afresh (as on the first start) rather than the rewritten history.
 
-The first clone writes a marker inside `.git` and removes it once the checkout is complete. An interrupted clone is redone on the next start. A `PICKLE_REPO_DIR` that is non-empty and not a pickle clone is refused, never deleted.
+Each cycle still leaves a few objects behind: those of earlier commits. Every `PICKLE_GIT_COMPACT_EVERY` commits, or once 4,096 objects are stored as files of their own, pickle copies what it reads (the head, its root tree and `<cluster>/`) into a new store next to the old one, swaps it in and deletes the old one. This touches nothing but local files. If anything fails, the old store is kept. Without this, the store would slowly fill the `emptyDir` until the pod is evicted.
+
+The first clone writes a marker inside `.git` and removes it once the store is complete. An interrupted clone is redone on the next start. A `PICKLE_REPO_DIR` that is non-empty and not a pickle clone is refused, never deleted.
