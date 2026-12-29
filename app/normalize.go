@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"time"
+	"unicode"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -83,9 +84,9 @@ func readHeader(u *unstructured.Unstructured) header {
 func (h header) render() string {
 	var b strings.Builder
 	if h.manager != "" {
-		b.WriteString("# last-manager: " + h.manager)
+		b.WriteString("# last-manager: " + oneLine(h.manager))
 		if h.operation != "" {
-			b.WriteString(" (" + h.operation + ")")
+			b.WriteString(" (" + oneLine(h.operation) + ")")
 		}
 		b.WriteByte('\n')
 	}
@@ -93,13 +94,32 @@ func (h header) render() string {
 		b.WriteString("# last-changed: " + h.changed + "\n")
 	}
 	if h.argoApp != "" {
-		b.WriteString("# argocd-app: " + h.argoApp + "\n")
+		b.WriteString("# argocd-app: " + oneLine(h.argoApp) + "\n")
 	}
 	if h.argoInitiatedBy != "" {
-		b.WriteString("# argocd-initiated-by: " + h.argoInitiatedBy + "\n")
+		b.WriteString("# argocd-initiated-by: " + oneLine(h.argoInitiatedBy) + "\n")
 	}
 	return b.String()
 }
+
+// oneLine keeps a header value inside its comment. Annotations and an
+// Application's status are free text to whoever can write them: a line break
+// in one would end the comment and put YAML of their choice in the file, to
+// be applied on a restore.
+func oneLine(s string) string {
+	if strings.IndexFunc(s, breaksLine) < 0 {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if breaksLine(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// breaksLine covers every line break YAML knows, and other control characters.
+func breaksLine(r rune) bool { return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' }
 
 // normalize returns a copy of u that can be re-applied to a fresh cluster:
 // server-populated, runtime and cluster-bound fields are removed.
@@ -199,6 +219,7 @@ func maskSecret(n *unstructured.Unstructured, key []byte) {
 		}
 	}
 	data, ok := n.Object["data"].(map[string]any)
+	dropValueCopies(n, data)
 	if !ok || len(data) == 0 {
 		delete(n.Object, "data")
 		return
@@ -208,6 +229,43 @@ func maskSecret(n *unstructured.Unstructured, key []byte) {
 		masked[k] = maskValue(v, key)
 	}
 	n.Object["data"] = masked
+}
+
+// secretCopyAnnotations hold the whole object as some tool last applied it,
+// values included, some of them compressed; what
+// kubectl.kubernetes.io/last-applied-configuration is to kubectl.
+var secretCopyAnnotations = map[string]bool{
+	"kapp.k14s.io/original":           true,
+	"objectset.rio.cattle.io/applied": true,
+	"banzaicloud.com/last-applied":    true,
+}
+
+// minValueCopy is the shortest base64 value looked for in annotations: the
+// form is so unlike ordinary text that a match is a copy.
+const minValueCopy = 8
+
+// dropValueCopies removes the annotations of Secret n that repeat its values:
+// the known ones, and any holding a value in base64 or a stringData block.
+func dropValueCopies(n *unstructured.Unstructured, data map[string]any) {
+	md, _ := n.Object["metadata"].(map[string]any)
+	ann, _ := md["annotations"].(map[string]any)
+	for k, v := range ann {
+		s, _ := v.(string)
+		drop := secretCopyAnnotations[k] || strings.Contains(s, `"stringData"`)
+		for _, d := range data {
+			if drop {
+				break
+			}
+			b64, _ := d.(string)
+			drop = len(b64) >= minValueCopy && strings.Contains(s, b64)
+		}
+		if drop {
+			delete(ann, k)
+		}
+	}
+	if ann != nil && len(ann) == 0 {
+		delete(md, "annotations")
+	}
 }
 
 func maskValue(v any, key []byte) string {

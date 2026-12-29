@@ -103,12 +103,29 @@ func addWithItems(r refSet, name string, src map[string]any) {
 	}
 }
 
-// secretIndex: namespace -> "kind/name" of the referencing object -> refs.
-type secretIndex struct {
-	byNS map[string]map[string]refSet
+// pack flattens r into one string, "secret\x00key\x00key\n" per Secret,
+// sorted: the index keeps one per workload for good, and nested maps took
+// several times the memory of the names in them.
+func (r refSet) pack() string {
+	lines := make([]string, 0, len(r))
+	for secret, keys := range r {
+		ks := make([]string, 0, len(keys))
+		for k := range keys {
+			ks = append(ks, k)
+		}
+		sort.Strings(ks)
+		lines = append(lines, strings.Join(append([]string{secret}, ks...), "\x00"))
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, "\n")
 }
 
-func newSecretIndex() *secretIndex { return &secretIndex{byNS: map[string]map[string]refSet{}} }
+// secretIndex: namespace -> "kind/name" of the referencing object -> packed refs.
+type secretIndex struct {
+	byNS map[string]map[string]string
+}
+
+func newSecretIndex() *secretIndex { return &secretIndex{byNS: map[string]map[string]string{}} }
 
 // set records refs for one object (nil/empty removes it); reports whether anything changed.
 func (x *secretIndex) set(ns, obj string, refs refSet) bool {
@@ -124,14 +141,15 @@ func (x *secretIndex) set(ns, obj string, refs refSet) bool {
 		}
 		return true
 	}
-	if had && equalRefs(old, refs) {
+	packed := refs.pack()
+	if had && old == packed {
 		return false
 	}
 	if cur == nil {
-		cur = map[string]refSet{}
+		cur = map[string]string{}
 		x.byNS[ns] = cur
 	}
-	cur[obj] = refs
+	cur[obj] = packed
 	return true
 }
 
@@ -149,7 +167,9 @@ func (x *secretIndex) render(ns string) []byte {
 	merged := map[string]*indexEntry{}
 	keys := map[string]map[string]bool{}
 	for obj, refs := range objs {
-		for secret, ks := range refs {
+		for _, line := range strings.Split(refs, "\n") {
+			ks := strings.Split(line, "\x00")
+			secret := ks[0]
 			e := merged[secret]
 			if e == nil {
 				e = &indexEntry{}
@@ -157,7 +177,7 @@ func (x *secretIndex) render(ns string) []byte {
 				keys[secret] = map[string]bool{}
 			}
 			e.UsedBy = append(e.UsedBy, obj)
-			for k := range ks {
+			for _, k := range ks[1:] {
 				keys[secret][k] = true
 			}
 		}
@@ -174,24 +194,6 @@ func (x *secretIndex) render(ns string) []byte {
 		return nil
 	}
 	return append([]byte("# Secrets referenced by objects in this namespace: names and keys only, never values.\n"), body...)
-}
-
-func equalRefs(a, b refSet) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for s, ka := range a {
-		kb, ok := b[s]
-		if !ok || len(ka) != len(kb) {
-			return false
-		}
-		for k := range ka {
-			if !kb[k] {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 func refObjID(kind, name string) string { return strings.ToLower(kind) + "/" + name }

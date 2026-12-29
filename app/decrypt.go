@@ -141,7 +141,7 @@ func runDecrypt(args []string, stdout, stderr io.Writer) int {
 		return fail("nothing written")
 	}
 	for _, o := range outs {
-		if err := os.WriteFile(o.path, []byte(o.content), 0o600); err != nil {
+		if err := writePrivate(o.path, []byte(o.content)); err != nil {
 			return fail("%v", err)
 		}
 	}
@@ -154,6 +154,28 @@ func runDecrypt(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "pickle decrypt: %s skipped: written masked, before encryption was on\n", plural(masked, "Secret"))
 	}
 	return 0
+}
+
+// writePrivate writes a file only its owner can read, replacing whatever is at
+// p: a symlink committed to the jar under that name isn't followed, and an
+// existing file's wider permissions aren't kept. The temporary name is
+// git-ignored like the final one.
+func writePrivate(p string, content []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(p), "secret-*.raw.yaml") // mode 0600
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(content)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), p)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+	}
+	return err
 }
 
 func plural(n int, what string) string {
