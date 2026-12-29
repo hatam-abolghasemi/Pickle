@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -531,7 +534,7 @@ func TestChangedAndBackIsNotCommitted(t *testing.T) {
 	if m.commits.Load() != 1 {
 		t.Fatalf("commits = %d, want 1", m.commits.Load())
 	}
-	committed, _ := os.ReadFile(e.abs(p))
+	committed, _, _ := e.mirrored(p)
 
 	e.handle(app, at("2026-10-28T05:20:58Z", "busy"), false, true)
 	e.handle(app, at("2026-10-28T05:20:59Z", "default"), false, true)
@@ -541,7 +544,7 @@ func TestChangedAndBackIsNotCommitted(t *testing.T) {
 	if m.commits.Load() != 1 {
 		t.Error("a change that was undone before the commit produced a header-only commit")
 	}
-	if b, _ := os.ReadFile(e.abs(p)); string(b) != string(committed) {
+	if b, _, _ := e.mirrored(p); string(b) != string(committed) {
 		t.Errorf("file must be back to the committed bytes:\n%s", b)
 	}
 	if len(e.dirty)+len(e.unpushed) != 0 {
@@ -701,5 +704,161 @@ func TestUnpushedChangesSurviveRestart(t *testing.T) {
 	}
 	if files["stg/team/configmap-same.yaml"] == "" || files["prod/a.yaml"] != "a\n" {
 		t.Errorf("unrelated files lost: %v", keys(files))
+	}
+}
+
+// A file is on disk only while its change isn't pushed; one changed again
+// during the push stays, and is pushed next.
+func TestOnlyPendingFilesStayOnDisk(t *testing.T) {
+	remote := newRemote(t)
+	cfg := &config{Cluster: "stg", RepoDir: filepath.Join(t.TempDir(), "repo"), GitURL: remote, GitBranch: "master", AuthorName: "p", AuthorEmail: "p@p"}
+	g, err := openGitStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := newEngine(cfg, nil, testDisco, g, newMetrics("stg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.backfill = false
+	cms := &resource{gvr: schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, kind: "ConfigMap", namespaced: true, token: "configmap"}
+	set := func(name, v string, deleted bool) string {
+		return e.handle(cms, obj(t, `{apiVersion: v1, kind: ConfigMap, metadata: {name: `+name+`, namespace: team}, data: {v: "`+v+`"}}`), deleted, true)
+	}
+	onDisk := func(p string) bool { _, err := os.Stat(e.abs(p)); return err == nil }
+	flush := func() {
+		t.Helper()
+		if err := e.flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	a, b := set("a", "1", false), set("b", "1", false)
+	g.url = filepath.Join(t.TempDir(), "nowhere")
+	if e.flush(context.Background()) == nil {
+		t.Fatal("push to nowhere succeeded")
+	}
+	if !onDisk(a) || !onDisk(b) {
+		t.Fatal("a file was dropped before its change was pushed")
+	}
+	g.url = remote
+	flush()
+	if onDisk(a) || onDisk(b) {
+		t.Fatal("pushed files are still on disk")
+	}
+
+	set("a", "2", false)
+	e.dropPushed([]string{a}) // as if a push that read the older a ended now
+	if !onDisk(a) {
+		t.Fatal("a change made during a push was dropped")
+	}
+	set("b", "1", true)
+	flush()
+	f := remoteFiles(t, remote)
+	if !strings.Contains(f[a], `v: "2"`) || f[b] != "" {
+		t.Fatalf("remote has %v", f)
+	}
+	set("a", "2", false)
+	if len(e.dirty) != 0 || onDisk(a) {
+		t.Fatal("an unchanged object was written again")
+	}
+}
+
+func TestNextDelay(t *testing.T) {
+	const base, top = 5 * time.Second, time.Minute
+	d := nextDelay(base, time.Hour, base, top)
+	var got []time.Duration
+	for range 4 {
+		got = append(got, d)
+		d = nextDelay(d, time.Second, base, top)
+	}
+	if want := []time.Duration{base, 15 * time.Second, top, top}; !slices.Equal(got, want) {
+		t.Errorf("delays while busy = %v, want %v", got, want)
+	}
+	if d := nextDelay(top, top, base, top); d != base {
+		t.Errorf("delay after a quiet spell = %v, want %v", d, base)
+	}
+}
+
+// A restart right after a push, with pushed files still on disk and helper
+// files written again before the repo is loaded, deletes nothing from Git.
+func TestRestartKeepsHelperFiles(t *testing.T) {
+	remote := newRemote(t)
+	cfg := &config{Cluster: "stg", RepoDir: filepath.Join(t.TempDir(), "repo"), GitURL: remote, GitBranch: "master", AuthorName: "p", AuthorEmail: "p@p"}
+	id := "stg/" + clusterIDFile
+	for range 3 {
+		g, err := openGitStore(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, err := newEngine(cfg, nil, testDisco, g, newMetrics("stg"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.uid = "uid-1"
+		e.mu.Lock()
+		e.writeAuxLocked(id, renderClaim(e.uid)) // as claim does
+		e.mu.Unlock()
+		if _, err := e.discover(); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.loadExisting(); err != nil {
+			t.Fatal(err)
+		}
+		e.markLocked("stg/"+unreadableFile, change{op: 'M'}) // marked, but not on disk
+		if err := e.flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if f := remoteFiles(t, remote); parseClaim([]byte(f[id])) != "uid-1" || f["stg/"+kindsFile] == "" {
+			t.Fatalf("helper files lost: %v", keys(f))
+		}
+	}
+}
+
+// An encrypted Secret's unchanged values keep their blobs when the file is
+// only in the git store, and while a flush runs.
+func TestSecretBlobsKeptFromGit(t *testing.T) {
+	enc, _ := testEncrypter(t)
+	remote := newRemote(t)
+	cfg := &config{Cluster: "stg", RepoDir: filepath.Join(t.TempDir(), "repo"), GitURL: remote, GitBranch: "master", AuthorName: "p", AuthorEmail: "p@p", FingerprintKey: testFPKey, Encrypter: enc}
+	g, err := openGitStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.compactEvery = 1
+	e, err := newEngine(cfg, nil, testDisco, g, newMetrics("stg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.backfill = false
+	sec := &resource{gvr: schema.GroupVersionResource{Version: "v1", Resource: "secrets"}, kind: "Secret", namespaced: true, token: "secret"}
+	cms := &resource{gvr: schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, kind: "ConfigMap", namespaced: true, token: "configmap"}
+	set := func(i int) string {
+		pw := base64.StdEncoding.EncodeToString([]byte(fmt.Sprint("pw", i)))
+		return e.handle(sec, obj(t, `{apiVersion: v1, kind: Secret, type: Opaque, metadata: {name: db, namespace: team}, data: {PASSWORD: `+pw+`, USER: YWRtaW4=}}`), false, true)
+	}
+	flush := func() error { return e.flush(context.Background()) }
+	p := set(0)
+	if err := flush(); err != nil {
+		t.Fatal(err)
+	}
+	user := writtenSecretData([]byte(remoteFiles(t, remote)[p]))["USER"]
+	if !strings.HasPrefix(user, "enc:") {
+		t.Fatalf("USER = %q", user)
+	}
+	for i := 1; i <= 5; i++ {
+		e.handle(cms, obj(t, fmt.Sprintf(`{apiVersion: v1, kind: ConfigMap, metadata: {name: c, namespace: team}, data: {i: "%d"}}`, i)), false, true)
+		done := make(chan error)
+		go func() { done <- flush() }()
+		set(i)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if err := flush(); err != nil {
+			t.Fatal(err)
+		}
+		if got := writtenSecretData([]byte(remoteFiles(t, remote)[p]))["USER"]; got != user {
+			t.Fatalf("round %d: an unchanged value was encrypted again", i)
+		}
 	}
 }

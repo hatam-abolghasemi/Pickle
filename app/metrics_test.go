@@ -31,7 +31,9 @@ func TestMetricsFormat(t *testing.T) {
 		}
 	}
 	for name := range samples {
-		if !typed[name] {
+		// A summary's samples are typed under its own name.
+		family := strings.TrimSuffix(strings.TrimSuffix(name, "_sum"), "_count")
+		if !typed[name] && !typed[family] {
 			t.Errorf("%s has no TYPE", name)
 		}
 	}

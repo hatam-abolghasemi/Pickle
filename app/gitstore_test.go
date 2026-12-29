@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/cgi"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -126,8 +129,8 @@ func TestGitStoreRedoesInterruptedClone(t *testing.T) {
 	if err := writeFile(filepath.Join(dir, "stg", "half.yaml"), "partial"); err != nil {
 		t.Fatal(err)
 	}
-	storeFor(t, remote, dir)
-	if b, _ := os.ReadFile(filepath.Join(dir, "stg", "a.yaml")); string(b) != "a\n" {
+	g := storeFor(t, remote, dir)
+	if b, _, _ := g.readPushed("stg/a.yaml"); string(b) != "a\n" {
 		t.Fatal("clone was not redone")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "stg", "half.yaml")); err == nil {
@@ -237,11 +240,11 @@ func TestGitStoreKeepsOnlyItsOwnCluster(t *testing.T) {
 	pushFile(t, remote, "prod/ns/p.yaml", "p\n", "prod")
 	pushFile(t, remote, "stg/ns/s.yaml", "s\n", "stg")
 	g := clusterStore(t, remote, "stg")
-	if b, _ := os.ReadFile(filepath.Join(g.dir, "stg", "ns", "s.yaml")); string(b) != "s\n" {
-		t.Fatal("own cluster's files must be checked out")
+	if b, _, _ := g.readPushed("stg/ns/s.yaml"); string(b) != "s\n" {
+		t.Fatal("own cluster's files must be readable")
 	}
-	if _, err := os.Stat(filepath.Join(g.dir, "prod")); err == nil {
-		t.Fatal("other clusters' files must not be written out")
+	if _, err := os.Stat(filepath.Join(g.dir, "stg")); err == nil {
+		t.Fatal("pushed files must not be written out")
 	}
 	head, err := g.fetch(context.Background())
 	if err != nil {
@@ -440,5 +443,113 @@ func TestGitStoreFetchAfterRevertWithBitmaps(t *testing.T) {
 	stage(t, g, map[string]string{"stg/n/b.yaml": "b\n"})
 	if _, err := g.push(context.Background()); err != nil {
 		t.Fatalf("push: %v", err)
+	}
+}
+
+// A big push streams its pack, over HTTP from a file: git accepts it and it
+// holds everything.
+func TestPushedPackIsValid(t *testing.T) {
+	backend := "/usr/lib/git-core/git-http-backend"
+	for _, over := range []string{"file", "http"} {
+		t.Run(over, func(t *testing.T) {
+			remote := newRemote(t)
+			url := remote
+			var sent int64
+			if over == "http" {
+				if _, err := os.Stat(backend); err != nil {
+					t.Skip("no git-http-backend")
+				}
+				if out, err := exec.Command("git", "-C", remote, "config", "http.receivepack", "true").CombinedOutput(); err != nil {
+					t.Fatalf("%v: %s", err, out)
+				}
+				h := &cgi.Handler{Path: backend, Env: []string{"GIT_PROJECT_ROOT=" + filepath.Dir(remote), "GIT_HTTP_EXPORT_ALL=1"}}
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "git-receive-pack") {
+						sent = r.ContentLength
+					}
+					h.ServeHTTP(w, r)
+				}))
+				defer srv.Close()
+				url = srv.URL + "/" + filepath.Base(remote)
+			}
+			g := clusterStore(t, url, "stg")
+			files := map[string]string{}
+			for i := range 300 {
+				files[fmt.Sprintf("stg/ns%d/f%d.yaml", i%7, i)] = strings.Repeat(fmt.Sprintf("line %d\n", i), 50)
+			}
+			stage(t, g, files)
+			if _, err := g.push(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if over == "http" && sent < 1<<10 {
+				t.Fatalf("the request declared %d bytes", sent)
+			}
+			stage(t, g, map[string]string{"stg/ns0/f0.yaml": "small\n"})
+			if _, err := g.push(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			files["stg/ns0/f0.yaml"] = "small\n"
+			got := remoteFiles(t, remote)
+			for p, want := range files {
+				if got[p] != want {
+					t.Fatalf("%s differs on the remote", p)
+				}
+			}
+			if out, err := exec.Command("git", "-C", remote, "fsck", "--full", "--strict").CombinedOutput(); err != nil {
+				t.Fatalf("git fsck: %v\n%s", err, out)
+			}
+			if _, err := os.Stat(filepath.Join(g.dir, gitFullDir)); err == nil {
+				t.Fatal("the pack file was left behind")
+			}
+		})
+	}
+}
+
+// Another cluster's changes are dropped on fetch: of each only the commit and
+// root tree stay.
+func TestFetchKeepsNothingOfOtherClusters(t *testing.T) {
+	remote := newRemote(t)
+	pushFile(t, remote, "stg/a.yaml", "a\n", "seed")
+	g := clusterStore(t, remote, "stg")
+	var last plumbing.Hash
+	for i := range 3 {
+		pushFile(t, remote, "prod/ns/big.yaml", strings.Repeat(fmt.Sprintf("%d\n", i), 10000), "prod")
+		pushFile(t, remote, "stg/by-hand.yaml", fmt.Sprintf("%d\n", i), "someone edits our directory")
+		var err error
+		if last, err = g.fetch(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b, ok, err := g.readFile(last, "stg/by-hand.yaml"); err != nil || !ok || string(b) != "2\n" {
+		t.Fatalf("own directory incomplete after a fetch: %q %v %v", b, ok, err)
+	}
+	if b, ok, err := g.readFile(last, "stg/a.yaml"); err != nil || !ok || string(b) != "a\n" {
+		t.Fatalf("unchanged file lost: %q %v %v", b, ok, err)
+	}
+	if _, ok, _ := g.readFile(last, "prod/ns/big.yaml"); ok {
+		t.Fatal("another cluster's file was kept")
+	}
+	packs, _ := filepath.Glob(filepath.Join(g.dir, ".git", "objects", "pack", "*.pack"))
+	if len(packs) != 1 {
+		t.Fatalf("%d packs, want only the first download's", len(packs))
+	}
+}
+
+func TestCompactsOnManyLooseObjects(t *testing.T) {
+	remote := newRemote(t)
+	g := clusterStore(t, remote, "stg")
+	cycle(t, g, "stg/a.yaml", "a\n")
+	g.loose = compactLoose
+	cycle(t, g, "stg/b.yaml", "b\n")
+	if g.loose != 0 {
+		t.Fatal("not compacted")
+	}
+	loose, _ := filepath.Glob(filepath.Join(g.dir, ".git", "objects", "??", "*"))
+	if len(loose) != 0 {
+		t.Fatalf("%d loose objects left", len(loose))
+	}
+	cycle(t, g, "stg/c.yaml", "c\n")
+	if f := remoteFiles(t, remote); f["stg/a.yaml"] != "a\n" || f["stg/b.yaml"] != "b\n" || f["stg/c.yaml"] != "c\n" {
+		t.Fatalf("remote has %v", f)
 	}
 }

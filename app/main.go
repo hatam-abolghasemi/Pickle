@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"k8s.io/client-go/dynamic"
@@ -57,11 +58,15 @@ func main() {
 	}
 
 	m := newMetrics(cfg.Cluster)
+	m.jar = newJarStats(cfg.TopObjects)
 	if cfg.Encrypter != nil {
 		m.secretEncryption.Store(1)
 	}
 	go serveMetrics(cfg.MetricsAddr, m)
 
+	if strings.HasPrefix(cfg.GitURL, "http://") {
+		slog.Warn("PICKLE_GIT_URL is plain http://: everything pickle mirrors crosses the network unencrypted; use https:// or ssh")
+	}
 	store, err := openGitStore(cfg)
 	if err != nil {
 		fatal("git", err)

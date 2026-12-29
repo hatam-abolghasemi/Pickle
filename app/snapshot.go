@@ -174,7 +174,7 @@ func indexPack(r io.ReadSeeker) (*packIndex, error) {
 	for i, h := range refBases {
 		b, ok := p.byHash[h]
 		if !ok {
-			return nil, fmt.Errorf("delta base %s not in the pack", h)
+			return nil, fmt.Errorf("delta base %s: %w", h, plumbing.ErrObjectNotFound)
 		}
 		p.bases[i] = b
 		p.kids[b]++
@@ -308,12 +308,13 @@ func (p *packIndex) sparse(head plumbing.Hash, cluster string) ([]plumbing.Hash,
 
 // writeTo stores the objects hs (see writePack).
 func (p *packIndex) writeTo(st *filesystem.Storage, hs []plumbing.Hash) error {
-	return writePack(st, hs, p.object)
+	return writePack(st, hs, p.object, nil)
 }
 
 // writePack stores the objects hs, read with get, as one pack of whole
-// (undeltified) objects, one object in memory at a time.
-func writePack(st *filesystem.Storage, hs []plumbing.Hash, get func(plumbing.Hash) (plumbing.ObjectType, []byte, error)) error {
+// (undeltified) objects, one object in memory at a time. stored, if not nil,
+// is told each object's compressed size.
+func writePack(st *filesystem.Storage, hs []plumbing.Hash, get func(plumbing.Hash) (plumbing.ObjectType, []byte, error), stored func(plumbing.Hash, int64)) error {
 	seen := make(map[plumbing.Hash]bool, len(hs))
 	uniq := make([]plumbing.Hash, 0, len(hs))
 	for _, h := range hs {
@@ -338,7 +339,11 @@ func writePack(st *filesystem.Storage, hs []plumbing.Hash, get func(plumbing.Has
 		var t plumbing.ObjectType
 		var content []byte
 		if t, content, err = get(h); err == nil {
+			before := pw.n
 			err = pw.object(t, content)
+			if stored != nil {
+				stored(h, pw.n-before)
+			}
 		}
 	}
 	if err == nil {
@@ -356,13 +361,14 @@ type packWriter struct {
 	out io.Writer
 	sum hash.Hash
 	z   *zlib.Writer
+	n   int64 // compressed bytes of the objects so far
 }
 
 func newPackWriter(w io.Writer) *packWriter {
 	sum := sha1.New()
 	out := io.MultiWriter(w, sum)
 	bw := bufio.NewWriterSize(out, 32<<10)
-	return &packWriter{w: bw, out: w, sum: sum, z: zlib.NewWriter(bw)}
+	return &packWriter{w: bw, out: w, sum: sum, z: zlib.NewWriter(io.Discard)}
 }
 
 func (pw *packWriter) header(n uint32) error {
@@ -391,7 +397,7 @@ func (pw *packWriter) object(t plumbing.ObjectType, content []byte) error {
 	if _, err := pw.w.Write(hdr[:n]); err != nil {
 		return err
 	}
-	pw.z.Reset(pw.w)
+	pw.z.Reset(countWriter{pw.w, &pw.n})
 	if _, err := pw.z.Write(content); err != nil {
 		return err
 	}

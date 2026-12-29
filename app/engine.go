@@ -17,9 +17,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -58,6 +60,8 @@ type resource struct {
 	token      string
 	// metaOnly: watched and listed as metadata only (see handleMeta).
 	metaOnly bool
+	// done is closed when the type's watch goroutine has ended.
+	done chan struct{}
 }
 
 func (r *resource) id() string { return groupName(r.gvr.Group) + "/" + r.gvr.Resource }
@@ -73,8 +77,11 @@ type entry struct {
 }
 
 type change struct {
-	op      byte // 'A', 'M', 'D'
-	manager string
+	op       byte // 'A', 'M', 'D'
+	manager  string
+	res      string    // resource id; "" for helper files
+	at       time.Time // when the oldest change not yet pushed was seen
+	was, now fileInfo  // the file as committed and as it will be; set by settleLocked
 }
 
 type discoverer interface {
@@ -100,21 +107,32 @@ type engine struct {
 	order      []*resource
 	cancels    map[string]context.CancelFunc
 	entries    map[string]entry
+	owners     *fileOwners
 	aux        map[string][32]byte // _kinds.txt and _secrets-referenced.txt helper files
 	idx        *secretIndex
 	dirty      map[string]change
 	unpushed   map[string]change
 	final      string
 	backfill   bool
-	touched    map[string]bool   // paths written/deleted by watches during backfill: newer than backfill pages
-	visited    map[string]bool   // paths seen by backfill
-	backfilled map[string]bool   // resource ids fully backfilled
-	brokenAPIs map[string]string // group/version -> why discovery failed for it
-	excluded   map[string]bool   // resource ids excluded by PICKLE_EXCLUDE
-	argo       *argoSyncs        // last sync of each Argo CD Application, for headers
+	touched    map[string]bool      // paths written/deleted by watches during backfill: newer than backfill pages
+	visited    map[string]bool      // paths seen by backfill
+	backfilled map[string]bool      // resource ids fully backfilled
+	brokenAPIs map[string]string    // group/version -> why discovery failed for it
+	problems   map[string]string    // resource id -> why its probe failed
+	denied     map[string]string    // resource id -> why its watch is refused, while it's retried
+	incomplete map[string]*resource // types whose backfill failed, relisted until it works
+	excluded   map[string]bool      // resource ids excluded by PICKLE_EXCLUDE
+	argo       *argoSyncs           // last sync of each Argo CD Application, for headers
+
+	// For metrics and PICKLE_IGNORE_CHANGES, guarded by mu too.
+	pushing     map[string]change         // taken from dirty and unpushed while a push is in flight
+	lastPending atomic.Pointer[time.Time] // see oldestPending
+	firstFill   bool                      // the jar was empty at startup: the backfill fills it, nothing changed
+	ignored     map[string][]fieldPath    // resource id -> fields whose changes don't count
 
 	changed    chan struct{} // something is waiting to be committed
 	rediscover chan struct{} // the set of served types may have changed
+	lost       chan struct{} // a watch ended because its type wasn't found
 
 	// uid identifies the cluster this instance mirrors (see claim.go); ""
 	// until claimed.
@@ -133,24 +151,61 @@ var discoveryTriggers = map[string]bool{
 
 const rediscoveryDelay = 5 * time.Second
 
+// typeRetryDelay is the wait before types that failed their probe, or groups
+// that failed discovery, are tried again; it doubles up to typeRetryMax. With
+// nothing failing, nothing polls.
+var typeRetryDelay = 10 * time.Second
+
+const typeRetryMax = 5 * time.Minute
+
 func newEngine(cfg *config, dyn dynamic.Interface, disco discoverer, g *gitStore, m *metrics) (*engine, error) {
 	e := &engine{
 		cfg: cfg, dyn: dyn, disco: disco, git: g, m: m,
 		reg: newKindRegistry(), tokens: map[string]string{},
 		active: map[string]*resource{}, cancels: map[string]context.CancelFunc{},
-		entries: map[string]entry{}, aux: map[string][32]byte{}, idx: newSecretIndex(),
+		entries: map[string]entry{}, owners: newFileOwners(), aux: map[string][32]byte{}, idx: newSecretIndex(),
 		dirty: map[string]change{}, unpushed: map[string]change{},
 		backfill: true, touched: map[string]bool{}, visited: map[string]bool{}, backfilled: map[string]bool{},
 		excluded: map[string]bool{}, argo: newArgoSyncs(),
-		changed: make(chan struct{}, 1), rediscover: make(chan struct{}, 1),
+		changed: make(chan struct{}, 1), rediscover: make(chan struct{}, 1), lost: make(chan struct{}, 1),
+		denied: map[string]string{}, incomplete: map[string]*resource{},
 	}
-	if data, err := os.ReadFile(e.abs(path.Join(cfg.Cluster, kindsFile))); err == nil {
+	e.ignored = map[string][]fieldPath{}
+	data, ok, err := e.mirrored(path.Join(cfg.Cluster, kindsFile))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", kindsFile, err)
+	}
+	if ok {
 		if err := e.reg.load(data); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", kindsFile, err)
 		}
 		e.aux[path.Join(cfg.Cluster, kindsFile)] = sha256.Sum256(data)
 	}
+	pending := e.oldestPending
+	m.oldestPending.Store(&pending)
 	return e, nil
+}
+
+// oldestPending is when the oldest change not yet in Git was seen; zero when
+// Git holds everything. A scrape never waits for the engine, which holds its
+// lock while it loads the repo or builds a commit: it gets the last answer.
+func (e *engine) oldestPending() (oldest time.Time) {
+	if !e.mu.TryLock() {
+		if t := e.lastPending.Load(); t != nil {
+			return *t
+		}
+		return oldest
+	}
+	defer e.mu.Unlock()
+	defer func() { e.lastPending.Store(&oldest) }()
+	for _, m := range []map[string]change{e.dirty, e.unpushed, e.pushing} {
+		for _, c := range m {
+			if oldest.IsZero() || c.at.Before(oldest) {
+				oldest = c.at
+			}
+		}
+	}
+	return oldest
 }
 
 // headerCounts reports whether a header-only change is a real change for files
@@ -159,7 +214,37 @@ func (e *engine) headerCounts(res string) bool {
 	return res == secretsID && len(e.cfg.FingerprintKey) == 0
 }
 
+// bodyHash decides whether a file of resource res needs rewriting: contentHash,
+// without the fields in PICKLE_IGNORE_CHANGES.
+func (e *engine) bodyHash(content []byte, res string) [32]byte {
+	headerCounts := e.headerCounts(res)
+	if fields := e.ignored[res]; len(fields) > 0 {
+		if rest, ok := withoutFields(content, fields); ok {
+			if headerCounts {
+				rest = append(rest, content[:len(content)-len(stripHeader(content))]...)
+			}
+			return sha256.Sum256(rest)
+		}
+	}
+	return contentHash(content, headerCounts)
+}
+
 func (e *engine) abs(p string) string { return filepath.Join(e.cfg.RepoDir, filepath.FromSlash(p)) }
+
+// mirrored returns the file at p as pickle last wrote it: from disk while the
+// change isn't pushed yet, else from the git store.
+func (e *engine) mirrored(p string) ([]byte, bool, error) {
+	b, err := os.ReadFile(e.abs(p))
+	switch {
+	case err == nil:
+		return b, true, nil
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, false, err
+	case e.git == nil:
+		return nil, false, nil
+	}
+	return e.git.readPushed(p)
+}
 
 func (e *engine) run(parent context.Context) error {
 	ctx, abort := context.WithCancelCause(parent)
@@ -196,7 +281,7 @@ func (e *engine) run(parent context.Context) error {
 		e.flush(fctx) // push whatever is pending before exiting
 	}()
 
-	e.activateInitial(ctx, res)
+	settled := e.activateInitial(ctx, res)
 	if err := e.runBackfill(ctx); err != nil {
 		if ctx.Err() != nil {
 			return aborted(ctx)
@@ -204,6 +289,7 @@ func (e *engine) run(parent context.Context) error {
 		return err
 	}
 	e.finishBackfill()
+	e.relistIncomplete(ctx)
 	startup()
 	startup = nil
 	soon()
@@ -214,7 +300,18 @@ func (e *engine) run(parent context.Context) error {
 		defer t.Stop()
 		tick = t.C
 	}
-	var settle <-chan time.Time
+	var settle, retry <-chan time.Time
+	var lastLost time.Time
+	retryDelay := typeRetryDelay
+	retryLater := func() {
+		if retry == nil {
+			retry = time.After(retryDelay)
+			retryDelay = min(retryDelay*2, typeRetryMax)
+		}
+	}
+	if !settled {
+		retryLater()
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -222,15 +319,24 @@ func (e *engine) run(parent context.Context) error {
 		case <-e.rediscover:
 			settle = time.After(rediscoveryDelay) // a Helm chart often installs several CRDs at once
 			continue
+		case <-e.lost:
+			lastLost = time.Now()
+			retryLater()
+			continue
 		case <-settle:
+			settle = nil
+		case <-retry:
+			retry = nil
 		case <-tick:
 		}
-		settle = nil
 		done := working()
 		if res, err := e.discover(); err != nil {
-			slog.Warn("rediscovery failed", "err", err)
-		} else {
-			e.activateLater(ctx, res)
+			slog.Warn("rediscovery failed; will retry", "err", err)
+			retryLater()
+		} else if !e.activateLater(ctx, res) {
+			retryLater()
+		} else if time.Since(lastLost) > typeRetryMax {
+			retryDelay = typeRetryDelay
 		}
 		done()
 		soon()
@@ -245,14 +351,12 @@ func (e *engine) claim(ctx context.Context) error {
 		return err
 	}
 	p := path.Join(e.cfg.Cluster, clusterIDFile)
-	data, err := os.ReadFile(e.abs(p))
-	switch {
-	case err == nil:
-		if have := parseClaim(data); have != "" && have != uid {
-			return &claimError{dir: e.cfg.Cluster, have: have, want: uid}
-		}
-	case !os.IsNotExist(err):
+	data, _, err := e.mirrored(p)
+	if err != nil {
 		return err
+	}
+	if have := parseClaim(data); have != "" && have != uid {
+		return &claimError{dir: e.cfg.Cluster, have: have, want: uid}
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -281,7 +385,7 @@ func (e *engine) checkClaimLocked(head plumbing.Hash) error {
 			}
 		}
 		if _, pending := e.dirty[p]; !pending {
-			e.dirty[p] = change{op: 'A'}
+			e.dirty[p] = change{op: 'A', at: time.Now()}
 		}
 		return nil
 	}
@@ -351,6 +455,9 @@ func (e *engine) discover() ([]*resource, error) {
 	for _, r := range out {
 		r.token = e.reg.token(r.kind, r.gvr.Group)
 		e.tokens[r.token] = r.id()
+		if f := e.cfg.ignoredFields(r.gvr.Group, r.gvr.Resource, r.kind); len(f) > 0 {
+			e.ignored[r.id()] = f
+		}
 	}
 	for _, r := range excluded {
 		if !e.excluded[r.id()] {
@@ -385,20 +492,21 @@ func hasVerbs(have []string, want ...string) bool {
 }
 
 // probe checks read access with a 1-item list and returns the collection's current
-// resourceVersion, or why the type can't be read.
-func (e *engine) probe(ctx context.Context, r *resource) (rv, problem string) {
+// resourceVersion, or why the type can't be read. transient: it may work on
+// another try, unlike a type RBAC forbids.
+func (e *engine) probe(ctx context.Context, r *resource) (rv, problem string, transient bool) {
 	one := int64(1)
 	l, err := e.dyn.Resource(r.gvr).List(ctx, metav1.ListOptions{Limit: one})
 	switch {
 	case err == nil:
-		return l.GetResourceVersion(), ""
+		return l.GetResourceVersion(), "", false
 	case apierrors.IsForbidden(err):
-		return "", "forbidden"
+		return "", "forbidden", false
 	case apierrors.IsNotFound(err):
-		return "", "not found"
+		return "", "not found", false
 	default:
 		slog.Warn("probe failed", "resource", r.id(), "err", err)
-		return "", firstLine(err.Error())
+		return "", firstLine(err.Error()), !apierrors.IsMethodNotSupported(err)
 	}
 }
 
@@ -417,9 +525,32 @@ func firstLine(s string) string {
 func (e *engine) writeUnreadable(problems map[string]string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	lines := make([]string, 0, len(problems)+len(e.brokenAPIs))
-	for id, why := range problems {
-		lines = append(lines, id+": "+why)
+	e.problems = problems
+	e.writeUnreadableLocked()
+}
+
+// setDenied records why the watch of r is refused, "" once it works again.
+func (e *engine) setDenied(r *resource, why string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.active[r.id()] != r || e.denied[r.id()] == why {
+		return
+	}
+	if why == "" {
+		delete(e.denied, r.id())
+	} else {
+		e.denied[r.id()] = why
+	}
+	e.writeUnreadableLocked()
+}
+
+func (e *engine) writeUnreadableLocked() {
+	e.m.resourcesForbidden.Store(int64(len(e.problems) + len(e.denied)))
+	lines := make([]string, 0, len(e.problems)+len(e.denied)+len(e.brokenAPIs))
+	for _, m := range []map[string]string{e.problems, e.denied} {
+		for id, why := range m {
+			lines = append(lines, id+": "+why)
+		}
 	}
 	for gv, why := range e.brokenAPIs {
 		lines = append(lines, gv+": "+firstLine(why))
@@ -437,23 +568,31 @@ func (e *engine) writeUnreadable(problems map[string]string) {
 
 // activateInitial starts a live watch per readable type from "now"; the slow
 // backfill then fills in existing objects without racing those watches.
-func (e *engine) activateInitial(ctx context.Context, res []*resource) {
+// Returns false if something failed that may work on another try.
+func (e *engine) activateInitial(ctx context.Context, res []*resource) (settled bool) {
+	settled = true
 	problems := map[string]string{}
 	for _, r := range res {
-		rv, problem := e.probe(ctx, r)
+		rv, problem, transient := e.probe(ctx, r)
 		if problem != "" {
 			problems[r.id()] = problem
+			settled = settled && !transient
 			continue
 		}
-		e.startWatch(ctx, r, rv)
+		e.startWatch(ctx, r, rv, false)
 	}
-	e.m.resourcesForbidden.Store(int64(len(problems)))
 	e.writeUnreadable(problems)
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	slog.Info("watching", "types", len(e.order), "unreadable", len(problems))
+	return settled && len(e.brokenAPIs) == 0
 }
 
-// activateLater handles types that appeared (new CRDs, new RBAC) or disappeared.
-func (e *engine) activateLater(ctx context.Context, res []*resource) {
+// activateLater handles types that appeared (new CRDs, new RBAC, a probe that
+// works now) or disappeared. Returns false if something failed that may work
+// on another try.
+func (e *engine) activateLater(ctx context.Context, res []*resource) (settled bool) {
+	settled = true
 	seen := map[string]bool{}
 	problems := map[string]string{}
 	for _, r := range res {
@@ -464,42 +603,73 @@ func (e *engine) activateLater(ctx context.Context, res []*resource) {
 		if running {
 			continue
 		}
-		if _, problem := e.probe(ctx, r); problem != "" {
+		_, problem, transient := e.probe(ctx, r)
+		if ctx.Err() != nil {
+			return true
+		}
+		if problem != "" {
 			problems[r.id()] = problem
+			settled = settled && !transient
 			continue
 		}
 		slog.Info("new readable type", "resource", r.id())
-		rv := e.resync(ctx, r) // canonical informer order: list, then watch from the list's RV
-		if ctx.Err() != nil {
-			return
-		}
-		e.startWatch(ctx, r, rv)
+		e.startWatch(ctx, r, "", true)
 	}
-	e.m.resourcesForbidden.Store(int64(len(problems)))
 	e.writeUnreadable(problems)
 	e.mu.Lock()
 	var gone []*resource
 	for id, r := range e.active {
-		if !seen[id] {
+		// A group that failed discovery isn't gone, only down.
+		if _, broken := e.brokenAPIs[r.gvr.GroupVersion().String()]; !seen[id] && !broken {
 			gone = append(gone, r)
 		}
 	}
+	settled = settled && len(e.brokenAPIs) == 0
 	e.mu.Unlock()
 	for _, r := range gone {
 		slog.Info("type no longer served; stopping watch", "resource", r.id())
 		e.deactivate(r)
 	}
+	return settled
 }
 
-func (e *engine) startWatch(ctx context.Context, r *resource, rv string) {
+// relistIncomplete lists the types whose backfill failed again, in their
+// watch goroutine and until it works, so that none waits for a restart.
+func (e *engine) relistIncomplete(ctx context.Context) {
+	e.mu.Lock()
+	var rs []*resource
+	for id, r := range e.incomplete {
+		if e.active[id] == r {
+			rs = append(rs, r)
+		}
+	}
+	e.mu.Unlock()
+	for _, r := range rs {
+		e.deactivate(r)
+		<-r.done
+		e.startWatch(ctx, r, "", true)
+	}
+}
+
+// startWatch watches r from rv; with list, it lists the type first and
+// watches from the list's resourceVersion, the canonical informer order.
+func (e *engine) startWatch(ctx context.Context, r *resource, rv string, list bool) {
 	wctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	r.done = done
 	e.mu.Lock()
 	e.active[r.id()] = r
 	e.order = append(e.order, r)
 	e.cancels[r.id()] = cancel
 	e.m.resourcesWatched.Store(int64(len(e.active)))
 	e.mu.Unlock()
-	go e.watchLoop(wctx, r, rv)
+	go func() {
+		defer close(done)
+		if list {
+			rv = e.resync(wctx, r)
+		}
+		e.watchLoop(wctx, r, rv)
+	}()
 }
 
 func (e *engine) deactivate(r *resource) {
@@ -510,6 +680,10 @@ func (e *engine) deactivate(r *resource) {
 	}
 	delete(e.cancels, r.id())
 	delete(e.active, r.id())
+	if _, ok := e.denied[r.id()]; ok {
+		delete(e.denied, r.id())
+		e.writeUnreadableLocked()
+	}
 	for i, o := range e.order {
 		if o == r {
 			e.order = append(e.order[:i], e.order[i+1:]...)
@@ -544,10 +718,15 @@ func (e *engine) watchLoop(ctx context.Context, r *resource, rv string) {
 				return
 			case apierrors.IsGone(err) || apierrors.IsResourceExpired(err):
 				rv = e.resync(ctx, r)
-			case apierrors.IsForbidden(err) || apierrors.IsNotFound(err):
-				slog.Warn("watch no longer allowed or type removed; stopping", "resource", r.id(), "err", err)
+			case apierrors.IsNotFound(err):
+				slog.Warn("type not found; stopping its watch", "resource", r.id(), "err", err)
 				e.deactivate(r)
+				notify(e.lost)
 				return
+			case apierrors.IsForbidden(err):
+				// Kept, and retried: it may be the authorizer that failed.
+				e.setDenied(r, "watch forbidden")
+				fallthrough
 			default:
 				slog.Warn("watch failed; retrying", "resource", r.id(), "err", err, "in", backoff)
 				sleepCtx(ctx, backoff)
@@ -555,6 +734,7 @@ func (e *engine) watchLoop(ctx context.Context, r *resource, rv string) {
 			}
 			continue
 		}
+		e.setDenied(r, "")
 		opened, from := time.Now(), rv
 		var end watchEnd
 		rv, end = e.consume(ctx, r, w, rv)
@@ -591,7 +771,17 @@ const (
 )
 
 func (e *engine) consume(ctx context.Context, r *resource, w watch.Interface, rv string) (string, watchEnd) {
-	for ev := range w.ResultChan() {
+	for {
+		var ev watch.Event
+		var open bool
+		select {
+		case <-ctx.Done():
+			return rv, watchClosed
+		case ev, open = <-w.ResultChan():
+		}
+		if !open {
+			return rv, watchClosed
+		}
 		switch ev.Type {
 		case watch.Added, watch.Modified, watch.Deleted:
 			switch o := ev.Object.(type) {
@@ -621,7 +811,6 @@ func (e *engine) consume(ctx context.Context, r *resource, w watch.Interface, rv
 			return rv, watchFailed
 		}
 	}
-	return rv, watchClosed
 }
 
 // resyncRetryDelay is the wait after the first failed resync list; it doubles
@@ -661,6 +850,10 @@ func (e *engine) resync(ctx context.Context, r *resource) string {
 					e.touched[p] = true
 				}
 			}
+		}
+		if _, ok := e.incomplete[r.id()]; ok {
+			delete(e.incomplete, r.id())
+			e.m.backfillTypesDone.Add(1)
 		}
 		e.mu.Unlock()
 		done()
@@ -749,6 +942,12 @@ func (e *engine) listAllMeta(ctx context.Context, r *resource, ns string, live b
 	}
 }
 
+// getRetries: how often a failed GET of one object is repeated before the
+// object is left until it changes, over about 8 seconds.
+const getRetries = 4
+
+var getRetryDelay = 500 * time.Millisecond
+
 // handleMeta handles an object of a metadata-only type. An owned object is
 // skipped from its metadata alone, as handle would skip it; one without an
 // owner (a bare Pod, a Job no CronJob made), or whose owner is in
@@ -762,10 +961,18 @@ func (e *engine) handleMeta(ctx context.Context, r *resource, m *metav1.PartialO
 	ri := e.dyn.Resource(r.gvr)
 	var u *unstructured.Unstructured
 	var err error
-	if r.namespaced {
-		u, err = ri.Namespace(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
-	} else {
-		u, err = ri.Get(ctx, m.Name, metav1.GetOptions{})
+	delay := getRetryDelay
+	for try := 0; ; try++ {
+		if r.namespaced {
+			u, err = ri.Namespace(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
+		} else {
+			u, err = ri.Get(ctx, m.Name, metav1.GetOptions{})
+		}
+		if err == nil || try == getRetries || apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || ctx.Err() != nil {
+			break
+		}
+		sleepCtx(ctx, delay)
+		delay *= 2
 	}
 	switch {
 	case err == nil:
@@ -777,7 +984,17 @@ func (e *engine) handleMeta(ctx context.Context, r *resource, m *metav1.PartialO
 	}
 	// Counted as seen either way, so a resync never drops a file for an
 	// object that exists.
-	return objPath(e.cfg.Cluster, r.namespaced, m.Namespace, r.token, m.Name)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pathLocked(r, m.Namespace, m.Name, false)
+}
+
+// pathLocked is the repo path of an object; see fileOwners for claim.
+func (e *engine) pathLocked(r *resource, ns, name string, claim bool) string {
+	return e.owners.path(objPath(e.cfg.Cluster, r.namespaced, ns, r.token, name), name, func(p string) bool {
+		_, ok := e.entries[p]
+		return ok
+	}, claim)
 }
 
 // metaObject is the part of an object handle reads to skip or remove it:
@@ -819,7 +1036,6 @@ func (e *engine) handle(r *resource, u *unstructured.Unstructured, deleted, live
 	if isArgoApplication(r) {
 		e.argo.note(u, deleted)
 	}
-	p := objPath(e.cfg.Cluster, r.namespaced, u.GetNamespace(), r.token, u.GetName())
 	// Owned objects derive from a parent we already mirror, unless their
 	// owner is in PICKLE_MIRROR_OWNED_BY.
 	skip := !e.cfg.mirrorsOwned(u.GetOwnerReferences())
@@ -834,6 +1050,11 @@ func (e *engine) handle(r *resource, u *unstructured.Unstructured, deleted, live
 			skip = true
 		}
 	}
+	e.mu.Lock()
+	// During the backfill a deleted object keeps its path too: it is marked
+	// as touched, which must not hide a similarly named one yet to be listed.
+	p := e.pathLocked(r, u.GetNamespace(), u.GetName(), !deleted && !skip || live && e.backfill)
+	e.mu.Unlock()
 
 	var src []byte
 	var srcSum [32]byte
@@ -905,6 +1126,9 @@ func (e *engine) handle(r *resource, u *unstructured.Unstructured, deleted, live
 
 	if deleted || skip {
 		if _, tracked := e.entries[p]; tracked {
+			if e.backfill {
+				e.owners.names[p] = u.GetName()
+			}
 			e.removeLocked(p, readHeader(u).manager)
 		}
 		return p
@@ -925,8 +1149,11 @@ func (e *engine) handle(r *resource, u *unstructured.Unstructured, deleted, live
 		slog.Warn("render failed", "path", p, "err", err)
 		return p
 	}
-	sum := contentHash(content, headerCounts)
+	sum := e.bodyHash(content, r.id())
 	if existed && old.hash == sum {
+		if len(e.ignored[r.id()]) > 0 && old.src != ([32]byte{}) {
+			e.m.changesIgnored.Add(1)
+		}
 		old.src = srcSum
 		e.entries[p] = old
 		return p
@@ -936,13 +1163,14 @@ func (e *engine) handle(r *resource, u *unstructured.Unstructured, deleted, live
 		return p
 	}
 	e.entries[p] = entry{hash: sum, res: r.id(), src: srcSum}
+	e.owners.wrote(p, u.GetName())
 	e.m.written.Add(1)
 	op := byte('M')
 	if !existed {
 		op = 'A'
 		e.m.objectsTracked.Add(1)
 	}
-	e.markLocked(p, change{op: op, manager: h.manager})
+	e.markLocked(p, change{op: op, manager: h.manager, res: r.id()})
 	return p
 }
 
@@ -957,15 +1185,19 @@ func (e *engine) renderedFrom(p string, srcSum [32]byte) bool {
 // writtenSecret is the data of p as last written, so unchanged values keep
 // their encrypted lines.
 func (e *engine) writtenSecret(p string) map[string]string {
-	b, err := os.ReadFile(e.abs(p))
+	b, ok, err := e.mirrored(p)
 	if err != nil {
+		slog.Warn("read failed; the Secret's values are encrypted again", "path", p, "err", err)
+	}
+	if !ok {
 		return nil
 	}
 	return writtenSecretData(b)
 }
 
 func (e *engine) removeLocked(p, manager string) {
-	if _, ok := e.entries[p]; !ok {
+	en, ok := e.entries[p]
+	if !ok {
 		return
 	}
 	if err := os.Remove(e.abs(p)); err != nil && !os.IsNotExist(err) {
@@ -973,14 +1205,21 @@ func (e *engine) removeLocked(p, manager string) {
 		return
 	}
 	delete(e.entries, p)
+	if !e.backfill {
+		delete(e.owners.names, p)
+	}
 	e.m.objectsTracked.Add(-1)
 	e.m.deleted.Add(1)
-	e.markLocked(p, change{op: 'D', manager: manager})
+	e.markLocked(p, change{op: 'D', manager: manager, res: en.res})
 }
 
 func (e *engine) markLocked(p string, c change) {
-	if prev, ok := e.dirty[p]; ok && prev.op == 'A' && c.op == 'M' {
-		c.op = 'A'
+	c.at = time.Now()
+	if prev, ok := e.dirty[p]; ok {
+		if prev.op == 'A' && c.op == 'M' {
+			c.op = 'A'
+		}
+		c.at = prev.at
 	}
 	e.dirty[p] = c
 	notify(e.changed)
@@ -1047,13 +1286,14 @@ func (e *engine) writeFile(p string, content []byte) error {
 	return os.Rename(tmp.Name(), full)
 }
 
-// loadExisting indexes files already in the repo so unchanged objects are not
-// rewritten and objects deleted while pickle was down can be cleaned up.
+// loadExisting indexes the files last pushed, and those on disk whose change
+// wasn't (the container restarted before a push), so unchanged objects are not
+// rewritten and objects deleted while pickle was down can be cleaned up. A
+// deletion that wasn't pushed leaves nothing on disk: the backfill finds the
+// object gone.
 func (e *engine) loadExisting() error {
-	root := e.abs(e.cfg.Cluster)
-	var committed map[string]plumbing.Hash
-	reopened := e.git != nil && e.git.reopened
-	if reopened {
+	committed := map[string]plumbing.Hash{}
+	if e.git != nil {
 		var err error
 		if committed, err = e.git.committedFiles(); err != nil {
 			return err
@@ -1061,7 +1301,23 @@ func (e *engine) loadExisting() error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	err := filepath.WalkDir(root, func(full string, d fs.DirEntry, err error) error {
+	load := func(rel string, data []byte) (res string) {
+		base := path.Base(rel)
+		if strings.HasPrefix(base, "_") {
+			e.aux[rel] = sha256.Sum256(data)
+			return ""
+		}
+		if !strings.HasSuffix(base, ".yaml") {
+			return ""
+		}
+		if t := tokenOf(base, e.tokens); t != "" {
+			res = e.tokens[t]
+		}
+		e.owners.load(rel, data)
+		e.entries[rel] = entry{hash: e.bodyHash(data, res), res: res}
+		return res
+	}
+	err := filepath.WalkDir(e.abs(e.cfg.Cluster), func(full string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if os.IsNotExist(err) {
 				return filepath.SkipAll
@@ -1071,8 +1327,7 @@ func (e *engine) loadExisting() error {
 		if d.IsDir() {
 			return nil
 		}
-		base := d.Name()
-		if strings.HasPrefix(base, ".pickle-") {
+		if strings.HasPrefix(d.Name(), ".pickle-") {
 			return os.Remove(full) // leftover temp file from a crash
 		}
 		rel, _ := filepath.Rel(e.cfg.RepoDir, full)
@@ -1081,38 +1336,42 @@ func (e *engine) loadExisting() error {
 		if err != nil {
 			return err
 		}
-		if reopened {
-			h, ok := committed[rel]
+		h, ok := committed[rel]
+		switch {
+		case e.git == nil:
+			load(rel, data)
+		case !ok:
+			e.markLocked(rel, change{op: 'A', res: load(rel, data)})
+		case h != plumbing.ComputeHash(plumbing.BlobObject, data):
 			delete(committed, rel)
-			switch {
-			case !ok:
-				e.markLocked(rel, change{op: 'A'})
-			case h != plumbing.ComputeHash(plumbing.BlobObject, data):
-				e.markLocked(rel, change{op: 'M'})
+			e.markLocked(rel, change{op: 'M', res: load(rel, data)})
+			// The jar's statistics describe what is in Git.
+			_, old, err := readObject(e.git.repo, h)
+			if err != nil {
+				return fmt.Errorf("read %s: %w", rel, err)
 			}
+			e.m.jar.load(rel, old)
+		default: // pushed just before the restart, or written again by claim or discover
+			delete(e.dirty, rel)
+			return os.Remove(full) // loaded below
 		}
-		if strings.HasPrefix(base, "_") {
-			e.aux[rel] = sha256.Sum256(data)
-			return nil
-		}
-		if !strings.HasSuffix(base, ".yaml") {
-			return nil
-		}
-		res := ""
-		if t := tokenOf(base, e.tokens); t != "" {
-			res = e.tokens[t]
-		}
-		e.entries[rel] = entry{hash: contentHash(data, e.headerCounts(res)), res: res}
 		return nil
 	})
-	if err == nil {
-		for p := range committed {
-			e.markLocked(p, change{op: 'D'})
-		}
+	if err != nil {
+		return err
 	}
+	for rel, h := range committed {
+		_, data, err := readObject(e.git.repo, h)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", rel, err)
+		}
+		load(rel, data)
+		e.m.jar.load(rel, data)
+	}
+	e.firstFill = len(e.entries) == 0
 	e.m.objectsTracked.Store(int64(len(e.entries)))
 	slog.Info("existing repo state loaded", "objects", len(e.entries))
-	return err
+	return nil
 }
 
 // ---- backfill ----
@@ -1184,7 +1443,8 @@ func (e *engine) runBackfill(ctx context.Context) error {
 		}
 	}
 	for _, r := range failed {
-		slog.Error("backfill incomplete: existing objects of this type are not mirrored until they change", "resource", r.id())
+		e.incomplete[r.id()] = r
+		slog.Error("backfill incomplete; relisting this type until it works", "resource", r.id())
 	}
 	return nil
 }
@@ -1264,6 +1524,11 @@ func (e *engine) finishBackfill() {
 			}
 		}
 	}
+	for p, name := range e.owners.names {
+		if _, tracked := e.entries[p]; !tracked || name != "" && safeName(name) == name {
+			delete(e.owners.names, p)
+		}
+	}
 	e.backfill = false
 	e.touched, e.visited = nil, nil
 	e.final = "initial sync complete"
@@ -1277,17 +1542,17 @@ func (e *engine) finishBackfill() {
 // ---- committing ----
 
 // commitLoop sleeps until something changes. It then waits for changes to
-// settle (CommitDelay after the last one, at most CommitMaxDelay after the first),
-// so a Helm upgrade touching many objects becomes one commit. Failed pushes are
-// retried with backoff. Nothing runs while the cluster is quiet.
+// settle (see nextDelay), at most CommitMaxDelay after the first, so a Helm
+// upgrade touching many objects becomes one commit. Failed pushes are retried
+// with backoff. Nothing runs while the cluster is quiet.
 func (e *engine) commitLoop(ctx context.Context) {
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
 	defer timer.Stop()
-	var first, holdUntil time.Time
-	backoff := e.cfg.CommitDelay
+	var first, last, holdUntil time.Time
+	delay, backoff := e.cfg.CommitDelay, e.cfg.CommitDelay
 	schedule := func() {
-		at := time.Now().Add(e.cfg.CommitDelay)
+		at := time.Now().Add(delay)
 		if limit := first.Add(e.cfg.CommitMaxDelay); at.After(limit) {
 			at = limit
 		}
@@ -1303,6 +1568,7 @@ func (e *engine) commitLoop(ctx context.Context) {
 		case <-e.changed:
 			if first.IsZero() {
 				first = time.Now()
+				delay = nextDelay(delay, first.Sub(last), e.cfg.CommitDelay, e.cfg.CommitMaxDelay)
 			}
 			schedule()
 		case <-timer.C:
@@ -1313,8 +1579,25 @@ func (e *engine) commitLoop(ctx context.Context) {
 				continue
 			}
 			first, holdUntil, backoff = time.Time{}, time.Time{}, e.cfg.CommitDelay
+			last = time.Now()
 		}
 	}
+}
+
+// nextDelay is how long changes must be quiet before the next commit, given
+// the delay before the last one and how long ago that was. The first commit
+// after a quiet spell of maxDelay waits base; while changes keep coming, each
+// waits longer than the one before (5s, 15s, 1m by default): a cluster that
+// never settles gets one commit a minute, and a lone change is in Git within
+// seconds.
+func nextDelay(delay, since, base, maxDelay time.Duration) time.Duration {
+	if since >= maxDelay {
+		return base
+	}
+	if delay *= 3; delay*2 > maxDelay {
+		return maxDelay
+	}
+	return delay
 }
 
 // flush commits everything changed since the last successful push, on top of the
@@ -1344,8 +1627,21 @@ func (e *engine) flush(ctx context.Context) error {
 		e.mu.Unlock()
 		return e.failFlush(err)
 	}
+	foreign, err := e.git.noteForeignChange(head)
+	if err != nil {
+		e.mu.Unlock()
+		e.m.pushFailures.Add(1)
+		slog.Warn("cannot compare this cluster's directory with the last push; will retry", "err", err)
+		return err
+	}
+	if foreign {
+		slog.Warn("something other than pickle changed this cluster's directory in Git; restoring it", "directory", e.cfg.Cluster, "head", head.String())
+	}
 	changes := e.unpushed
 	for p, c := range e.dirty {
+		if prev, ok := changes[p]; ok {
+			c.at = prev.at
+		}
 		changes[p] = c
 	}
 	e.dirty, e.unpushed = map[string]change{}, map[string]change{}
@@ -1357,14 +1653,26 @@ func (e *engine) flush(ctx context.Context) error {
 	}
 	sort.Strings(paths)
 	paths = e.settleLocked(head, paths, changes)
-	msg := e.message(paths, changes, note)
+	about := note
+	if foreign {
+		about = strings.TrimPrefix(note+", undo changes made outside pickle", ", ")
+	}
+	msg := e.message(paths, changes, about)
 	committed, err := e.git.commit(head, paths, msg, note != "")
+	e.pushing = changes
+	filling := e.firstFill && (e.backfill || note != "")
 	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		e.pushing = nil
+		e.mu.Unlock()
+	}()
 
 	conflicts := 0
 	if err == nil && committed {
 		conflicts, err = e.git.push(ctx)
 		e.m.pushConflicts.Add(int64(conflicts))
+		e.m.pushedBytes.Add(e.git.takeSent())
 	}
 	if err != nil {
 		e.mu.Lock()
@@ -1382,14 +1690,37 @@ func (e *engine) flush(ctx context.Context) error {
 		slog.Warn("commit/push failed; will retry", "changes", len(changes), "err", err)
 		return err
 	}
+	e.dropPushed(paths)
+	e.git.closeReader()
 	if committed {
 		e.m.commits.Add(1)
 		e.m.lastPush.Store(time.Now().Unix())
+		e.m.jar.pushed(changes, e.git.sizes, filling, time.Now())
 		slog.Info("pushed", "changes", len(changes), "note", note, "conflicts", conflicts)
-		e.git.dropCaches(paths)
+		e.git.dropCaches()
 		e.git.compact(ctx)
 	}
 	return nil
+}
+
+// dropPushed removes the files at paths, now in the git store, from disk,
+// except those changed again since. On disk every mirrored file would cost
+// the pod its page cache, inode and dentry for nothing.
+func (e *engine) dropPushed(paths []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, p := range paths {
+		if _, pending := e.dirty[p]; !pending {
+			e.dropFile(p)
+		}
+	}
+}
+
+// dropFile removes p from disk without recording a deletion: Git has it.
+func (e *engine) dropFile(p string) {
+	if err := os.Remove(e.abs(p)); err != nil && !os.IsNotExist(err) {
+		slog.Warn("remove failed", "path", p, "err", err)
+	}
 }
 
 // failFlush stops pickle when its directory belongs to another cluster:
@@ -1411,12 +1742,16 @@ func (e *engine) failFlush(err error) error {
 // committed on and drops what has no net change. An object can change and
 // change back between two commits, e.g. an Argo CD sync or refresh request
 // that its controller clears seconds later: the body ends up as it was and
-// only the header has moved. Such a file is put back to the committed bytes,
-// so neither the commit nor the next diff shows it. Add/modify ops are also
+// only the header has moved. Such a file is dropped from disk, leaving the
+// committed one, so neither the commit nor the next diff shows it. Add/modify ops are also
 // corrected to what the head holds, e.g. an object deleted and recreated
 // between commits is a modification, not an addition.
 func (e *engine) settleLocked(head plumbing.Hash, paths []string, changes map[string]change) []string {
-	tree, err := e.git.treeOf(head)
+	var tree *object.Tree
+	base, err := e.git.baseTree(head)
+	if err == nil && !base.IsZero() {
+		tree, err = object.GetTree(e.git.repo.Storer, base)
+	}
 	if err != nil {
 		slog.Warn("cannot read head tree; committing changes as they are", "err", err)
 		return paths
@@ -1441,24 +1776,29 @@ func (e *engine) settleLocked(head plumbing.Hash, paths []string, changes map[st
 			delete(changes, p)
 			continue
 		case onDisk && inHead:
-			if bytes.Equal(cur, old) {
-				delete(changes, p)
-				continue
-			}
-			if en, ok := e.entries[p]; ok && contentHash(cur, e.headerCounts(en.res)) == contentHash(old, e.headerCounts(en.res)) {
-				if err := e.writeFile(p, old); err != nil {
-					slog.Error("restore failed", "path", p, "err", err)
-					kept = append(kept, p)
-					continue
-				}
+			en, ok := e.entries[p]
+			if bytes.Equal(cur, old) || ok && e.bodyHash(cur, en.res) == e.bodyHash(old, en.res) {
+				e.dropFile(p)
 				delete(changes, p)
 				continue
 			}
 			c.op = 'M'
 		case onDisk:
 			c.op = 'A'
+		case c.op != 'D':
+			// No file and no deletion: Git keeps what it has.
+			slog.Error("changed file missing on disk; not committed", "path", p)
+			delete(changes, p)
+			continue
 		default:
 			c.op = 'D'
+		}
+		c.was, c.now = fileInfo{}, fileInfo{}
+		if inHead {
+			c.was = infoOf(old)
+		}
+		if onDisk {
+			c.now = infoOf(cur)
 		}
 		changes[p] = c
 		kept = append(kept, p)
@@ -1516,7 +1856,7 @@ func (e *engine) message(paths []string, changes map[string]change, note string)
 		c := changes[p]
 		b.WriteString(string(c.op) + " " + strings.TrimPrefix(p, e.cfg.Cluster+"/"))
 		if c.manager != "" {
-			b.WriteString("  [" + c.manager + "]")
+			b.WriteString("  [" + oneLine(c.manager) + "]")
 		}
 		b.WriteByte('\n')
 	}

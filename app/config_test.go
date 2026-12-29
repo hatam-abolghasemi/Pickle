@@ -25,7 +25,7 @@ func TestConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.CommitDelay != 10*time.Second || c.CommitMaxDelay != time.Minute || c.RediscoveryInterval != 0 {
+	if c.CommitDelay != 5*time.Second || c.CommitMaxDelay != time.Minute || c.RediscoveryInterval != 0 {
 		t.Fatalf("defaults: delay=%s max=%s rediscovery=%s", c.CommitDelay, c.CommitMaxDelay, c.RediscoveryInterval)
 	}
 	if len(c.Deprecated) != 0 {

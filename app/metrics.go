@@ -35,13 +35,18 @@ type metrics struct {
 	resourcesWatched   atomic.Int64
 	resourcesForbidden atomic.Int64
 
+	pushedBytes    atomic.Int64
+	changesIgnored atomic.Int64
+	oldestPending  atomic.Pointer[func() time.Time]
+	jar            *jarStats
+
 	secretEncryption      atomic.Int64
 	secretsEncrypted      atomic.Int64
 	secretEncryptFailures atomic.Int64
 }
 
 func newMetrics(cluster string) *metrics {
-	return &metrics{cluster: cluster, started: time.Now().Unix()}
+	return &metrics{cluster: cluster, started: time.Now().Unix(), jar: newJarStats(defaultTopObjects)}
 }
 
 func (m *metrics) write(w http.ResponseWriter) {
@@ -61,6 +66,16 @@ func (m *metrics) write(w http.ResponseWriter) {
 	g("pickle_push_failures_total", "Failed fetch/commit/push cycles.", "counter", m.pushFailures.Load())
 	g("pickle_push_conflicts_total", "Pushes that found another cluster had pushed first, and went again on top of it.", "counter", m.pushConflicts.Load())
 	g("pickle_last_push_timestamp_seconds", "Unix time of the last successful push.", "gauge", m.lastPush.Load())
+	g("pickle_pushed_bytes_total", "Bytes of Git data sent; the server stores less once it repacks.", "counter", m.pushedBytes.Load())
+	g("pickle_changes_ignored_total", "Changes not written because only fields in PICKLE_IGNORE_CHANGES changed.", "counter", m.changesIgnored.Load())
+	var pending int64
+	if f := m.oldestPending.Load(); f != nil {
+		if t := (*f)(); !t.IsZero() {
+			pending = int64(time.Since(t).Seconds())
+		}
+	}
+	g("pickle_oldest_pending_change_seconds", "Age of the oldest change seen but not in Git yet; 0 when Git holds everything.", "gauge", pending)
+	m.jar.write(w, m.cluster)
 	g("pickle_watch_reconnects_total", "Watch streams reopened (normal, every 30-60 minutes per type).", "counter", m.watchReconnects.Load())
 	g("pickle_resyncs_total", "Full relists of a type after its watch expired (410 Gone) or kept failing with the same error.", "counter", m.resyncs.Load())
 	g("pickle_resync_list_failures_total", "Relist attempts that failed and were retried; rising means a type can't be listed and isn't mirrored.", "counter", m.resyncListFailures.Load())

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-git/go-billy/v5/osfs"
@@ -21,7 +23,6 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
-	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
@@ -57,17 +58,38 @@ type gitStore struct {
 
 	compactEvery int
 	sinceCompact int
+	loose        int // loose objects stored since the last compaction
 
-	reopened bool
+	// pushed is this cluster's directory as last pushed, or as found at
+	// startup; restore, set while someone else's change to it is being
+	// undone, the directory to put back.
+	pushed, restore plumbing.Hash
 
 	// written: objects stored since their page cache was last dropped.
 	written []plumbing.Hash
+	packed  bool // a pack was stored since then
 	drops   dropper
+
+	// sizes: compressed size of each file in the last commit, 0 for one
+	// removed or already in the store.
+	sizes map[string]int64
+	sent  int64 // pack bytes sent since takeSent
+
+	// readMu guards writes to pushed, the renames of swapIn, and reader, a
+	// second handle on the store for readPushed, which runs while flush
+	// uses repo.
+	readMu sync.Mutex
+	reader *git.Repository
 }
 
 const (
 	objectCacheSize     = 2 * cache.MiByte
 	defaultCompactEvery = 256
+	// compactLoose loose objects trigger a compaction too: each is a file,
+	// and the kernel charges its inode and dentry (about 1.3 KiB) to the pod.
+	compactLoose = 4096
+	// packFrom changed files or more are committed as one pack.
+	packFrom = 100
 )
 
 func openGitStore(cfg *config) (*gitStore, error) {
@@ -94,7 +116,7 @@ func openGitStore(cfg *config) (*gitStore, error) {
 		if g.repo, err = git.Open(g.storage(".git"), osfs.New(g.dir)); err != nil {
 			return nil, err
 		}
-		g.reopened = true
+		g.loose = compactLoose // unknown: compact after the next commit
 	case gitErr == nil:
 		slog.Warn("redoing an interrupted clone", "dir", g.dir)
 		if err := clearDir(g.dir); err != nil {
@@ -106,7 +128,14 @@ func openGitStore(cfg *config) (*gitStore, error) {
 			return nil, err
 		}
 	}
-	return g, nil
+	ref, err := g.repo.Reference(plumbing.NewRemoteReferenceName("origin", g.branch), true)
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return g, nil
+	}
+	if err == nil {
+		g.pushed, err = g.clusterDir(ref.Hash())
+	}
+	return g, err
 }
 
 const (
@@ -117,10 +146,9 @@ const (
 )
 
 // initialClone downloads the branch head (depth 1), keeps only what pickle
-// reads of it (see downloadSnapshot) and writes this cluster's directory into an
-// empty worktree; other clusters' files are never written out. A marker inside
-// .git is removed only once the checkout is complete, so an interrupted clone
-// is redone on the next start. A non-empty directory without a .git is
+// reads of it (see downloadSnapshot). No file is checked out: the worktree only
+// ever holds changes not pushed yet. A marker inside .git is removed only once
+// the store is complete, so an interrupted clone is redone on the next start. A non-empty directory without a .git is
 // refused, never deleted.
 func (g *gitStore) initialClone() error {
 	entries, err := os.ReadDir(g.dir)
@@ -156,84 +184,8 @@ func (g *gitStore) initialClone() error {
 	if g.repo, err = git.Open(g.storage(".git"), osfs.New(g.dir)); err != nil {
 		return err
 	}
-	head, err := g.repo.Reference(plumbing.NewBranchReferenceName(g.branch), true)
-	switch {
-	case errors.Is(err, plumbing.ErrReferenceNotFound):
-	case err != nil:
-		return err
-	default:
-		if err := g.checkout(head.Hash()); err != nil {
-			return fmt.Errorf("checkout: %w", err)
-		}
-	}
-	g.drops.later(nil, []string{g.dir}) // the checkout: read back only if an object changes
+	g.drops.later(nil, []string{filepath.Join(g.dir, ".git")})
 	return os.Remove(filepath.Join(g.dir, ".git", cloneMarker))
-}
-
-// checkout writes this cluster's directory of commit h into the worktree,
-// one file at a time.
-func (g *gitStore) checkout(h plumbing.Hash) error {
-	root, err := g.rootTree(h)
-	if err != nil || root.IsZero() {
-		return err
-	}
-	entries, err := g.treeEntries(root)
-	if err != nil {
-		return err
-	}
-	e, ok := entries[g.cluster]
-	if !ok || e.Mode != filemode.Dir {
-		return nil
-	}
-	return g.checkoutTree(e.Hash, filepath.Join(g.dir, g.cluster))
-}
-
-func (g *gitStore) checkoutTree(h plumbing.Hash, dir string) error {
-	t, err := object.GetTree(g.repo.Storer, h)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	for _, e := range t.Entries {
-		if strings.ContainsAny(e.Name, `/\`) || e.Name == "." || e.Name == ".." || e.Name == ".git" {
-			return fmt.Errorf("unsafe path %q in tree %s", e.Name, h)
-		}
-		p := filepath.Join(dir, e.Name)
-		switch {
-		case e.Mode == filemode.Dir:
-			if err := g.checkoutTree(e.Hash, p); err != nil {
-				return err
-			}
-		case e.Mode.IsFile():
-			if err := g.checkoutBlob(e.Hash, p); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (g *gitStore) checkoutBlob(h plumbing.Hash, p string) error {
-	b, err := object.GetBlob(g.repo.Storer, h)
-	if err != nil {
-		return err
-	}
-	r, err := b.Reader()
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(f, r); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
 }
 
 // clearDir empties dir without removing dir itself (it may be a mount point).
@@ -281,17 +233,17 @@ func (g *gitStore) initStore(st *filesystem.Storage) (*git.Repository, error) {
 }
 
 // compact replaces the local object store with a sparse copy of itself (see
-// sparseStore) once enough commits have piled up: the packs fetched since,
+// sparseStore) once enough commits or loose objects have piled up: the packs fetched since,
 // and the loose objects of earlier commits, are never needed again, and
 // without this they would grow until the emptyDir limit evicts the pod. It
 // reads only this cluster's directory and costs no network. On any failure
 // the current store is kept.
 func (g *gitStore) compact(ctx context.Context) {
 	g.sinceCompact++
-	if g.sinceCompact < g.compactEvery {
+	if g.sinceCompact < g.compactEvery && g.loose < compactLoose {
 		return
 	}
-	g.sinceCompact = 0
+	g.sinceCompact, g.loose = 0, 0
 	if err := os.RemoveAll(filepath.Join(g.dir, gitCompactDir)); err != nil {
 		slog.Warn("git compaction skipped", "err", err)
 		return
@@ -311,6 +263,9 @@ func (g *gitStore) compact(ctx context.Context) {
 // swapIn makes the store at <dir>/<gitDir> the local store, keeping the
 // current one if anything fails.
 func (g *gitStore) swapIn(gitDir string) error {
+	g.readMu.Lock()
+	defer g.readMu.Unlock()
+	g.reader = nil
 	fresh, cur, old := filepath.Join(g.dir, gitDir), filepath.Join(g.dir, ".git"), filepath.Join(g.dir, gitOldDir)
 	os.RemoveAll(old)
 	if err := os.Rename(cur, old); err != nil {
@@ -329,7 +284,7 @@ func (g *gitStore) swapIn(gitDir string) error {
 		return fmt.Errorf("rolled back: %w", err)
 	}
 	g.repo = repo
-	g.written = g.written[:0]
+	g.written = nil
 	os.RemoveAll(old)
 	g.drops.later(nil, []string{cur})
 	return nil
@@ -424,19 +379,22 @@ func (g *gitStore) copySparse(src *git.Repository, st *filesystem.Storage, commi
 			}
 		}
 	}
-	return writePack(st, keep, func(h plumbing.Hash) (plumbing.ObjectType, []byte, error) {
-		o, err := src.Storer.EncodedObject(plumbing.AnyObject, h)
-		if err != nil {
-			return 0, nil, err
-		}
-		r, err := o.Reader()
-		if err != nil {
-			return 0, nil, err
-		}
-		defer r.Close()
-		b, err := io.ReadAll(r)
-		return o.Type(), b, err
-	})
+	return writePack(st, keep, func(h plumbing.Hash) (plumbing.ObjectType, []byte, error) { return readObject(src, h) }, nil)
+}
+
+// readObject reads one object whole.
+func readObject(repo *git.Repository, h plumbing.Hash) (plumbing.ObjectType, []byte, error) {
+	o, err := repo.Storer.EncodedObject(plumbing.AnyObject, h)
+	if err != nil {
+		return 0, nil, err
+	}
+	r, err := o.Reader()
+	if err != nil {
+		return 0, nil, err
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	return o.Type(), b, err
 }
 
 func gitAuth(cfg *config) (transport.AuthMethod, error) {
@@ -486,6 +444,62 @@ func (g *gitStore) fetch(ctx context.Context) (plumbing.Hash, error) {
 		return remote, err
 	}
 	return g.resnapshot(ctx)
+}
+
+// clusterDir returns the tree of this cluster's directory in commit h,
+// ZeroHash if there is none.
+func (g *gitStore) clusterDir(h plumbing.Hash) (plumbing.Hash, error) {
+	root, err := g.rootTree(h)
+	if err != nil {
+		return plumbing.ZeroHash, err
+	}
+	entries, err := g.treeEntries(root)
+	return entries[g.cluster].Hash, err
+}
+
+// noteForeignChange checks whether head holds this cluster's directory in a
+// state pickle didn't push, and if so has the next commit start from
+// pickle's own (see baseTree). Two tree reads per commit; files aren't
+// compared.
+func (g *gitStore) noteForeignChange(head plumbing.Hash) (bool, error) {
+	g.restore = plumbing.ZeroHash
+	if g.pushed.IsZero() || head.IsZero() {
+		return false, nil
+	}
+	dir, err := g.clusterDir(head)
+	if err != nil || dir == g.pushed {
+		return false, err
+	}
+	ref, err := g.repo.Reference(plumbing.NewBranchReferenceName(g.branch), true)
+	if err != nil {
+		return false, err
+	}
+	local, err := g.clusterDir(ref.Hash())
+	if err != nil || dir == local {
+		return false, err // a push that went through, but its answer was lost
+	}
+	g.restore = g.pushed
+	if g.repo.Storer.HasEncodedObject(g.pushed) != nil {
+		// Dropped with a rewritten history after a failed push. The local
+		// head has the same files plus that push's changes.
+		g.restore = local
+	}
+	return true, nil
+}
+
+// baseTree is the root tree the next commit on head edits: head's, with this
+// cluster's directory as pickle last pushed it if someone else changed it.
+func (g *gitStore) baseTree(head plumbing.Hash) (plumbing.Hash, error) {
+	root, err := g.rootTree(head)
+	if err != nil || g.restore.IsZero() {
+		return root, err
+	}
+	entries, err := g.treeEntries(root)
+	if err != nil {
+		return plumbing.ZeroHash, err
+	}
+	entries[g.cluster] = object.TreeEntry{Name: g.cluster, Mode: filemode.Dir, Hash: g.restore}
+	return g.storeTree(entries, false)
 }
 
 // fetchKnown fetches the remote head on top of the local commits the server
@@ -542,11 +556,13 @@ func (g *gitStore) fetchKnown(ctx context.Context) (remote plumbing.Hash, haves 
 		slog.Warn("the remote branch shares no commit with the local clone (was its history rewritten?); downloading its head afresh")
 		return remote, false, nil
 	}
-	if err := packfile.UpdateObjectStorage(g.repo.Storer, demux(req.Capabilities, resp)); err != nil {
-		return plumbing.ZeroHash, false, err
+	err = g.storeFetched(demux(req.Capabilities, resp), remote)
+	if errors.Is(err, plumbing.ErrObjectNotFound) {
+		slog.Warn("the local clone lacks objects the server took for known; downloading the head afresh", "err", err)
+		return remote, false, nil
 	}
-	if g.repo.Storer.HasEncodedObject(remote) != nil {
-		return plumbing.ZeroHash, false, fmt.Errorf("fetch: %s not received", remote)
+	if err != nil {
+		return plumbing.ZeroHash, false, fmt.Errorf("fetch: %w", err)
 	}
 	shallows := slices.DeleteFunc(req.Shallows, func(h plumbing.Hash) bool { return slices.Contains(resp.Unshallows, h) })
 	for _, h := range resp.Shallows {
@@ -558,6 +574,89 @@ func (g *gitStore) fetchKnown(ctx context.Context) (remote plumbing.Hash, haves 
 		return plumbing.ZeroHash, false, err
 	}
 	return remote, true, g.trackRemote(remote)
+}
+
+// storeFetched keeps, of a fetched pack, only what pickle reads of commit head:
+// the commit, its root tree, and whatever of this cluster's directory isn't
+// here yet. The rest, other clusters' changes, is dropped. The pack goes
+// through a file and packIndex, like the first download: go-git's parser
+// would hold what it resolves of another cluster's changes in memory, and
+// every pack kept would add its index to pickle's heap.
+func (g *gitStore) storeFetched(r io.Reader, head plumbing.Hash) error {
+	f, err := os.OpenFile(filepath.Join(g.dir, gitFullDir), os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err := io.Copy(f, r); err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	idx, err := indexPack(f)
+	if err != nil {
+		return err
+	}
+	// keep stores h from the pack unless it is already here.
+	keep := func(h plumbing.Hash) error {
+		if g.repo.Storer.HasEncodedObject(h) == nil {
+			return nil
+		}
+		t, content, err := idx.object(h)
+		if err != nil {
+			return err
+		}
+		_, err = g.storeObject(t, content)
+		return err
+	}
+	var walk func(h plumbing.Hash) error
+	walk = func(h plumbing.Hash) error {
+		if g.repo.Storer.HasEncodedObject(h) == nil {
+			return nil // here already, with everything below it
+		}
+		t, err := idx.tree(h)
+		if err != nil {
+			return err
+		}
+		for _, e := range t.Entries {
+			switch {
+			case e.Mode == filemode.Dir:
+				err = walk(e.Hash)
+			case e.Mode.IsFile():
+				err = keep(e.Hash)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return keep(h) // last, so a tree that is here is complete
+	}
+	_, content, err := idx.object(head)
+	if err != nil {
+		return err
+	}
+	c := &object.Commit{}
+	obj := &plumbing.MemoryObject{}
+	obj.SetType(plumbing.CommitObject)
+	obj.Write(content)
+	if err := c.Decode(obj); err != nil {
+		return err
+	}
+	if err := keep(c.TreeHash); err != nil {
+		return err
+	}
+	entries, err := g.treeEntries(c.TreeHash)
+	if err != nil {
+		return err
+	}
+	if e, ok := entries[g.cluster]; ok && e.Mode == filemode.Dir {
+		if err := walk(e.Hash); err != nil {
+			return err
+		}
+	}
+	return keep(head)
 }
 
 // uploadSession opens a fetch session; nil AdvRefs for an empty remote.
@@ -629,17 +728,33 @@ func (g *gitStore) resnapshot(ctx context.Context) (plumbing.Hash, error) {
 // cost follows the size of the change, not of the repo; the index and worktree
 // are never touched. Returns false if nothing changed.
 func (g *gitStore) commit(head plumbing.Hash, paths []string, msg string, allowEmpty bool) (bool, error) {
-	base, err := g.rootTree(head)
+	was, err := g.rootTree(head)
 	if err != nil {
 		return false, err
 	}
+	base, err := g.baseTree(head)
+	if err != nil {
+		return false, err
+	}
+	// Many blobs go into one pack: as loose objects each would be a file.
+	asPack := len(paths) >= packFrom
+	files := map[plumbing.Hash]string{} // blob -> path of one file holding it
 	edits := make(map[string]plumbing.Hash, len(paths))
+	g.sizes = make(map[string]int64, len(paths))
 	for _, p := range paths {
 		b, err := os.ReadFile(filepath.Join(g.dir, filepath.FromSlash(p)))
 		switch {
+		case err == nil && asPack:
+			h := plumbing.ComputeHash(plumbing.BlobObject, b)
+			if edits[p] = h; g.repo.Storer.HasEncodedObject(h) != nil {
+				files[h] = p
+			}
 		case err == nil:
 			if edits[p], err = g.storeObject(plumbing.BlobObject, b); err != nil {
 				return false, err
+			}
+			if st, err := os.Stat(g.loosePath(edits[p])); err == nil {
+				g.sizes[p] = st.Size()
 			}
 		case errors.Is(err, os.ErrNotExist):
 			edits[p] = plumbing.ZeroHash
@@ -647,11 +762,16 @@ func (g *gitStore) commit(head plumbing.Hash, paths []string, msg string, allowE
 			return false, err
 		}
 	}
+	if len(files) > 0 {
+		if err := g.packFiles(files); err != nil {
+			return false, err
+		}
+	}
 	tree, err := g.editTree(base, edits)
 	if err != nil {
 		return false, err
 	}
-	if tree == base && !allowEmpty {
+	if tree == was && !allowEmpty {
 		return false, nil
 	}
 	now := time.Now()
@@ -660,6 +780,20 @@ func (g *gitStore) commit(head plumbing.Hash, paths []string, msg string, allowE
 		return false, err
 	}
 	return true, nil
+}
+
+// packFiles stores the files (blob hash -> path) as one pack, and notes their
+// compressed sizes.
+func (g *gitStore) packFiles(files map[plumbing.Hash]string) error {
+	st, ok := g.repo.Storer.(*filesystem.Storage)
+	if !ok {
+		return errors.New("not a filesystem store")
+	}
+	g.packed = true
+	return writePack(st, slices.Collect(maps.Keys(files)), func(h plumbing.Hash) (plumbing.ObjectType, []byte, error) {
+		b, err := os.ReadFile(filepath.Join(g.dir, filepath.FromSlash(files[h])))
+		return plumbing.BlobObject, b, err
+	}, func(h plumbing.Hash, size int64) { g.sizes[files[h]] = size })
 }
 
 // rootTree returns the tree of commit h, or ZeroHash for ZeroHash.
@@ -730,6 +864,46 @@ func (g *gitStore) committedFiles() (map[string]plumbing.Hash, error) {
 	return files, nil
 }
 
+// readPushed returns the file at p as pickle last pushed it, and whether it
+// exists there, whatever someone else did to the branch since. Safe to call
+// while a flush runs.
+func (g *gitStore) readPushed(p string) ([]byte, bool, error) {
+	g.readMu.Lock()
+	defer g.readMu.Unlock()
+	b, ok, err := g.readTracked(p)
+	if err != nil && g.reader != nil {
+		g.reader = nil // opened before a pack was added
+		return g.readTracked(p)
+	}
+	return b, ok, err
+}
+
+// readTracked is readPushed with readMu held.
+func (g *gitStore) readTracked(p string) ([]byte, bool, error) {
+	if g.reader == nil {
+		repo, err := git.Open(g.storage(".git"), osfs.New(g.dir))
+		if err != nil {
+			return nil, false, err
+		}
+		g.reader = repo
+	}
+	if g.pushed.IsZero() {
+		return nil, false, nil
+	}
+	t, err := object.GetTree(g.reader.Storer, g.pushed)
+	if err != nil {
+		return nil, false, err
+	}
+	return readTreeFile(t, strings.TrimPrefix(p, g.cluster+"/"))
+}
+
+// closeReader frees what readPushed holds; the next call opens it again.
+func (g *gitStore) closeReader() {
+	g.readMu.Lock()
+	g.reader = nil
+	g.readMu.Unlock()
+}
+
 // readFile returns the file at p in commit h, and whether it exists there.
 func (g *gitStore) readFile(h plumbing.Hash, p string) ([]byte, bool, error) {
 	t, err := g.treeOf(h)
@@ -781,6 +955,7 @@ func (g *gitStore) storeObject(t plumbing.ObjectType, content []byte) (plumbing.
 	stored, err := g.repo.Storer.SetEncodedObject(obj)
 	if err == nil {
 		g.written = append(g.written, stored)
+		g.loose++
 	}
 	return stored, err
 }
@@ -898,6 +1073,7 @@ func (g *gitStore) writeCommit(tree, parent plumbing.Hash, msg string, author, c
 	h, err := g.repo.Storer.SetEncodedObject(obj)
 	if err == nil {
 		g.written = append(g.written, h)
+		g.loose++
 	}
 	if err != nil {
 		return err
@@ -984,7 +1160,7 @@ func (g *gitStore) pushOnce(ctx context.Context) error {
 	}
 	switch {
 	case remote == local.Hash:
-		return g.trackRemote(local.Hash)
+		return g.confirmPush(local)
 	case remote != parent:
 		return errRemoteMoved
 	}
@@ -994,24 +1170,40 @@ func (g *gitStore) pushOnce(ctx context.Context) error {
 	}
 	req := packp.NewReferenceUpdateRequestFromCapabilities(ar.Capabilities)
 	req.Commands = []*packp.Command{{Name: refName, Old: remote, New: local.Hash}}
+	if len(hashes) >= packFrom && (ep.Protocol == "http" || ep.Protocol == "https") {
+		p := filepath.Join(g.dir, gitFullDir)
+		defer os.Remove(p)
+		if err := g.writePackFile(p, hashes); err != nil {
+			return err
+		}
+		if fi, err := os.Stat(p); err == nil {
+			g.sent += fi.Size()
+		}
+		return g.sendPush(withPackFile(ctx, p), sess, req, local)
+	}
 	rd, wr := io.Pipe()
 	req.Packfile = rd
 	done := make(chan error, 1)
 	go func() {
-		_, err := packfile.NewEncoder(wr, g.repo.Storer, !ar.Capabilities.Supports(capability.OFSDelta)).Encode(hashes, 0)
-		if err != nil {
+		if err := g.sendPack(countWriter{wr, &g.sent}, hashes); err != nil {
 			done <- wr.CloseWithError(err)
 			return
 		}
 		done <- wr.Close()
 	}()
+	err = g.sendPush(ctx, sess, req, local)
+	rd.Close()
+	if perr := <-done; err == nil {
+		err = perr
+	}
+	return err
+}
+
+// sendPush sends req, which moves the branch to c, and records it once the
+// server accepted it.
+func (g *gitStore) sendPush(ctx context.Context, sess transport.ReceivePackSession, req *packp.ReferenceUpdateRequest, c *object.Commit) error {
 	rs, err := sess.ReceivePack(ctx, req)
 	if err != nil {
-		rd.Close()
-		<-done
-		return err
-	}
-	if err := <-done; err != nil {
 		return err
 	}
 	if rs != nil {
@@ -1019,7 +1211,76 @@ func (g *gitStore) pushOnce(ctx context.Context) error {
 			return err
 		}
 	}
-	return g.trackRemote(local.Hash)
+	return g.confirmPush(c)
+}
+
+// writePackFile writes the objects hs as a pack to a new file at p.
+func (g *gitStore) writePackFile(p string, hs []plumbing.Hash) error {
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	err = g.sendPack(f, hs)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// sendPack writes the objects hs as a pack, one in memory at a time. go-git's
+// encoder first loads all of them, uncompressed: a push of a whole cluster
+// took several times the memory of everything else pickle does.
+func (g *gitStore) sendPack(w io.Writer, hs []plumbing.Hash) error {
+	pw := newPackWriter(w)
+	if err := pw.header(uint32(len(hs))); err != nil {
+		return err
+	}
+	for _, h := range hs {
+		t, content, err := readObject(g.repo, h)
+		if err != nil {
+			return err
+		}
+		if err := pw.object(t, content); err != nil {
+			return err
+		}
+	}
+	return pw.close()
+}
+
+// loosePath is where the store keeps an object that isn't in a pack.
+func (g *gitStore) loosePath(h plumbing.Hash) string {
+	s := h.String()
+	return filepath.Join(g.dir, ".git", "objects", s[:2], s[2:])
+}
+
+// takeSent returns the pack bytes sent since the last call.
+func (g *gitStore) takeSent() int64 {
+	n := g.sent
+	g.sent = 0
+	return n
+}
+
+type countWriter struct {
+	w io.Writer
+	n *int64
+}
+
+func (c countWriter) Write(b []byte) (int, error) {
+	n, err := c.w.Write(b)
+	*c.n += int64(n)
+	return n, err
+}
+
+// confirmPush records commit c, now on the remote.
+func (g *gitStore) confirmPush(c *object.Commit) error {
+	dir, err := g.clusterDir(c.Hash)
+	if err != nil {
+		return err
+	}
+	g.readMu.Lock()
+	g.pushed = dir
+	g.readMu.Unlock()
+	return g.trackRemote(c.Hash)
 }
 
 // trackRemote records h as the remote branch head.
@@ -1185,18 +1446,17 @@ func (g *gitStore) claimIn(dir object.TreeEntry) (string, error) {
 	return parseClaim(data), nil
 }
 
-// dropCaches hands back the page cache of what a pushed commit wrote: the
-// objects stored since the last call, the packs (fetched ones included), and
-// the working-tree files at paths (repo-relative). See pagecache.go.
-func (g *gitStore) dropCaches(paths []string) {
-	files := make([]string, 0, len(g.written)+len(paths))
+// dropCaches hands back the page cache of the objects stored since the last
+// call. See pagecache.go.
+func (g *gitStore) dropCaches() {
+	files := make([]string, 0, len(g.written))
 	for _, h := range g.written {
-		s := h.String()
-		files = append(files, filepath.Join(g.dir, ".git", "objects", s[:2], s[2:]))
+		files = append(files, g.loosePath(h))
 	}
-	g.written = g.written[:0]
-	for _, p := range paths {
-		files = append(files, filepath.Join(g.dir, filepath.FromSlash(p)))
+	var trees []string
+	if g.packed {
+		trees = []string{filepath.Join(g.dir, ".git", "objects", "pack")}
 	}
-	g.drops.later(files, []string{filepath.Join(g.dir, ".git", "objects", "pack")})
+	g.written, g.packed = nil, false
+	g.drops.later(files, trees)
 }

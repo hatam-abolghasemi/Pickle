@@ -59,6 +59,12 @@ type config struct {
 	// parseMirrorOwnedBy and mirrorsOwned.
 	MirrorOwnedBy []excludeRule
 
+	// IgnoreChanges: fields whose changes alone don't rewrite a file, see
+	// parseIgnoreChanges.
+	IgnoreChanges []ignoreRule
+	// TopObjects: how many objects each per-object metric lists; 0: none.
+	TopObjects int
+
 	Deprecated []string
 }
 
@@ -202,7 +208,7 @@ func loadConfig() (*config, error) {
 	if c.Color, err = parseColor(os.Getenv("PICKLE_COLOR")); err != nil {
 		return nil, err
 	}
-	delayDefault := 10 * time.Second
+	delayDefault := 5 * time.Second
 	if os.Getenv("PICKLE_COMMIT_DELAY") == "" && os.Getenv("PICKLE_COMMIT_INTERVAL") != "" {
 		c.Deprecated = append(c.Deprecated, "PICKLE_COMMIT_INTERVAL is deprecated; it is used as PICKLE_COMMIT_DELAY")
 		if delayDefault, err = durEnv("PICKLE_COMMIT_INTERVAL", delayDefault); err != nil {
@@ -240,6 +246,14 @@ func loadConfig() (*config, error) {
 	c.ExcludeSecretTypes = parseExcludeSecretTypes(os.LookupEnv("PICKLE_EXCLUDE_SECRET_TYPES"))
 	if c.MirrorOwnedBy, err = parseMirrorOwnedBy(os.LookupEnv("PICKLE_MIRROR_OWNED_BY")); err != nil {
 		return nil, err
+	}
+	if c.IgnoreChanges, err = parseIgnoreChanges(os.Getenv("PICKLE_IGNORE_CHANGES")); err != nil {
+		return nil, err
+	}
+	if os.Getenv("PICKLE_METRICS_TOP_OBJECTS") != "0" {
+		if c.TopObjects, err = intEnv("PICKLE_METRICS_TOP_OBJECTS", defaultTopObjects); err != nil {
+			return nil, err
+		}
 	}
 	for _, pat := range c.ExcludeNamespaces {
 		if _, err := path.Match(pat, ""); err != nil {
@@ -350,6 +364,10 @@ func checkGitURL(u string) error {
 	if strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "ssh://") {
 		pu, err := url.Parse(u)
 		if err != nil {
+			var ue *url.Error
+			if errors.As(err, &ue) {
+				err = ue.Err // without the URL, which may hold a password
+			}
 			return fmt.Errorf("PICKLE_GIT_URL: %w", err)
 		}
 		if _, hasPassword := pu.User.Password(); hasPassword {
