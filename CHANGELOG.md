@@ -4,6 +4,46 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-28
+
+### Added
+
+- `PICKLE_IGNORE_CHANGES` (Helm: `config.ignoreChanges`), empty by default: fields whose changes alone don't cause a commit, written `Kind:/json/pointer`. One controller rewriting a heartbeat annotation could commit all day, and history grows with the number of commits. The field stays in the file and is refreshed when anything else in the object changes. See [docs/configuration.md](docs/configuration.md#ignoring-changes).
+- Metrics for what makes the jar grow: the largest and longest objects (`pickle_object_bytes`, `pickle_object_lines`), the most often changing ones (`pickle_object_changes_total`, `pickle_object_pushed_bytes_total`), changes per type, the size of the jar and the Git data sent. Each per-object metric names at most `PICKLE_METRICS_TOP_OBJECTS` objects (Helm: `config.metricsTopObjects`, default 20; `0` for none), so memory and series don't grow with the cluster. See [docs/operations.md](docs/operations.md#repo-size).
+- Metrics for what the jar is worth: the age of the oldest change not in Git yet (`pickle_oldest_pending_change_seconds`), the time changes take to get there, objects by where else they are defined, changes by what made them, and direct changes to objects that GitOps manages.
+- Two dashboard tabs, *Value* and *Jar Size*, showing them.
+
+### Changed
+
+- Memory no longer grows with two files per object. Pickle never kept the objects in memory, only two hashes each, but it kept a file of each on disk and another in its Git store, and the kernel charges about 1.3 KiB to the pod for every file. A mirrored file is now on disk only until its change is pushed, and Git's objects are packed. In a lab cluster of 26,700 objects the idle pod went from 109-137 MiB (53,700 files) to 31-54 MiB (about 100 files).
+- A push takes the same memory however big it is. go-git loaded every object of a push at once, and over HTTPS the whole pack too: the first push of the lab cluster peaked at 243 MiB, and with the default 128Mi limit pickle was killed during it. Pickle now sends objects one at a time, and big packs over HTTPS from a file: the same push peaks at 49 MiB.
+- Fetches keep only what pickle reads, the new commit and root tree, instead of every change of every other cluster on the branch until the next compaction, and no longer go through go-git's parser, which held those changes in memory.
+- Commits adapt to how busy the cluster is: a change after a quiet minute is committed after 5 quiet seconds, the next after 15, then 60, for as long as changes keep coming. `PICKLE_COMMIT_DELAY` is the first step and now defaults to `5s` (was `10s`); `PICKLE_COMMIT_MAX_DELAY`, still `1m`, is the longest any change is held. Set both to the same value for a fixed delay. See [docs/how-it-works.md](docs/how-it-works.md#committing).
+
+### Fixed
+
+- Objects of one type whose names differ only in case or in characters a file name can't hold, like ClusterRoles `system:view` and `system_view`, no longer overwrite each other's file, and deleting one no longer removes the other's. The first keeps its file name, any other gets a hash of its name appended (`clusterrole-system_view~<hash>.yaml`). Files already in the repo keep their names. See [docs/how-it-works.md](docs/how-it-works.md#layout).
+- Objects with names too long for a file name (over 255 characters with the kind) are mirrored, under a cut name with a hash. Writing them failed.
+- A type that fails its check at startup with an error that may pass, such as a timeout, is tried again until it works. It was left out until a CustomResourceDefinition or APIService changed or pickle restarted.
+- A type whose backfill keeps failing is relisted until it works, instead of being left out until the next restart.
+- A watch answered with `forbidden`, e.g. while an authorization webhook is down, is retried and listed in `_unreadable.txt` meanwhile. It stopped for good, without a trace in the repo.
+- A failed rediscovery is retried. The new CRD that triggered it was missed until the next one changed.
+- An API group that fails discovery for a moment keeps its watches, and is tried again until it answers.
+- A type that can't be listed no longer holds up the types installed after it.
+- An object without an owner in a type of `PICKLE_METADATA_WATCH`, e.g. a bare Pod, is read again when its `GET` fails. It was left out until it changed.
+
+### Security
+
+- Pickle's ServiceAccount can no longer exec, attach, port-forward or proxy into pods, services or nodes. Its read-everything role, `get` on `*`, covers those subresources too, and before Kubernetes 1.35 `get` was enough to exec into any pod, so whoever got hold of the token could do far more than read. RBAC can't subtract from a wildcard, so a ValidatingAdmissionPolicy, `pickle-read-only`, refuses these connections to that ServiceAccount only; pickle never makes them. Kubernetes 1.30 or newer; the chart skips it on older clusters and with `admissionPolicy.enabled: false`. See [docs/security.md](docs/security.md#access).
+- Secret values no longer reach Git through annotations. Tools such as kapp and Rancher keep a copy of the whole object, values included, in an annotation of their own, and only kubectl's was dropped. Those, and any annotation holding one of the Secret's values in base64 or a `stringData` block, are now dropped from Secrets. Affected files are rewritten once; values already pushed stay in the Git history, so rotate them.
+- Text from annotations and from an Argo CD Application's status can't break out of a file's header comment. A line break in the name of who started a sync put the lines after it into the file as YAML, to be applied on a restore.
+- `pickle decrypt` replaces what is at the output path instead of writing through it. A symlink committed to the jar as `secret-<name>.raw.yaml` sent the plain values wherever it pointed, and an existing file kept its wider permissions.
+- `PICKLE_GIT_URL` is left out of the error when it can't be parsed: it could log a password put there by mistake.
+- Changes someone else makes to a cluster's directory in the jar are undone with pickle's next push, with a warning in the log and `undo changes made outside pickle` in the commit subject. Before, an edited, added or removed file stayed that way until the object changed or pickle started on a fresh clone, ready to be applied on a restore. Other directories in the repo are left alone.
+- Pickle warns in the log when `PICKLE_GIT_URL` is plain `http://`.
+- The ServiceAccount no longer mounts its token by default (pickle's own pod still asks for it), and the `pickle` namespace in `k8s/` enforces the `restricted` Pod Security Standard.
+- Updated `golang.org/x/net` to 0.64.0 for [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051).
+
 ## [1.3.1] - 2026-12-04
 
 ### Added
@@ -204,7 +244,8 @@ Less CPU and memory, with the same files and commits: in a lab cluster of 6,600 
 - Prometheus metrics and a health endpoint.
 - Plain manifests, a Helm chart, and docs.
 
-[Unreleased]: https://github.com/hatam-abolghasemi/pickle/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/hatam-abolghasemi/pickle/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/hatam-abolghasemi/pickle/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/hatam-abolghasemi/pickle/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/hatam-abolghasemi/pickle/compare/v1.2.3...v1.3.0
 [1.2.3]: https://github.com/hatam-abolghasemi/pickle/compare/v1.2.2...v1.2.3
